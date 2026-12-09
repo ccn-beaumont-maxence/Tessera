@@ -6,6 +6,7 @@
     "packages/mcp/src",
     "packages/vscode-tess",
     "examples",
+    "benchmarks",
     "vitest.config.ts"
   ]
 }

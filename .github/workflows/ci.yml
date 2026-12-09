@@ -1,5 +1,8 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -15,3 +18,16 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test --coverage
+      # Benchmark tasks and checks must keep passing with the reference solutions.
+      - run: pnpm bench --oracle --out "$RUNNER_TEMP"
+      - name: new-project.sh (2d and 3d)
+        env:
+          TESS_ENGINE_URL: ${{ github.workspace }}
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@localhost
+          git config --global protocol.file.allow always
+          for kind in 2d 3d; do
+            ./new-project.sh "$RUNNER_TEMP/game-$kind" $kind
+            (cd "$RUNNER_TEMP/game-$kind" && pnpm test)
+          done

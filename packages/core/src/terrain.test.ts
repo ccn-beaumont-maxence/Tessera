@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { vec3 } from './math';
-import { Terrain, terrainAt, terrainMesh, terrainTrack, terrainY } from './terrain';
+import { Terrain, terrainAt, terrainMesh, terrainTrack, terrainTracks, terrainY } from './terrain';
 import { Transform3D } from './transform';
 import { World } from './world';
 
@@ -65,5 +65,20 @@ describe('Terrain', () => {
     expect(terrainAt(w, 0, 0)).toBeCloseTo(-0.1, 5);
     w.time = 3;
     expect(terrainAt(w, 0, 0)).toBe(0);
+  });
+
+  it('keeps a bounded number of lasting tracks, dropping the oldest', () => {
+    const w = new World();
+    const e = slope(w, 0);
+    const p = (i: number) => vec3(Math.cos(i / 20) * 5, 0, Math.sin(i / 20) * 5);
+    const q = p(19999.5);
+    const base = terrainAt(w, q.x, q.z);
+    terrainTrack(w, p(0), p(1), 0.3, 0.05);
+    const first = terrainTracks(w, e);
+    for (let i = 1; i < 20000; i++) terrainTrack(w, p(i), p(i + 1), 0.3, 0.05);
+    expect(terrainTracks(w, e).length).toBeLessThanOrEqual(16384 * 7);
+    // Dropping replaces the array: the renderer redraws everything on a new one.
+    expect(terrainTracks(w, e)).not.toBe(first);
+    expect(terrainAt(w, q.x, q.z)).toBeCloseTo(base - 0.05, 2);
   });
 });

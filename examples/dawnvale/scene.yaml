@@ -36,7 +36,7 @@ prefabs:
   Foreman:
     Transform3D: { scale: [1.6, 1.6, 1.6] }
     RigidBody: { lockRotation: true }
-    Collider: { shape: capsule, size: [1, 1.9, 1] }
+    Collider: { shape: capsule, size: [0.6, 1.2, 0.6] }
     Mob: { kind: foreman, label: Grimtooth the Foreman, level: 5, hp: 320, maxHp: 320, dmgMin: 9, dmgMax: 14, xp: 350, speed: 4, aggro: 12, respawn: 40 }
   Grapes:
     Transform3D: {}

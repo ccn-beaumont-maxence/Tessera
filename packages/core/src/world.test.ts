@@ -123,6 +123,26 @@ describe('systems', () => {
     expect(() => w.addSystem(Move)).toThrow('"Move" is already scheduled');
   });
 
+  it('allocates no callback per run and passes no stale terms', () => {
+    const w = new World();
+    w.add(w.spawn(), Pos);
+    w.add(w.spawn(), Vel);
+    const fns = new Set<unknown>();
+    const each = w.each.bind(w);
+    w.each = ((terms, fn) => {
+      fns.add(fn);
+      each(terms, fn);
+    }) as typeof w.each;
+    const args: number[] = [];
+    const s = system('S', [Pos], (world) => {
+      world.each([Vel], (...a: unknown[]) => args.push(a.filter((x) => x !== undefined).length));
+    });
+    s.run(w);
+    s.run(w);
+    expect(fns.size).toBe(3); // the system's callback once, the inner lambda twice
+    expect(args).toEqual([2, 2]);
+  });
+
   it('types non-mut terms as read-only', () => {
     system('ReadOnly', [Vel], (_w, _e, vel) => {
       // @ts-expect-error read-only term

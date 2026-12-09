@@ -12,19 +12,20 @@ import {
 import { dump, find } from '@tessera/headless';
 import { isDown, press } from '@tessera/input';
 import { RigidBody } from '@tessera/physics';
-import { Sprite, Text } from '@tessera/render';
+import { Sprite, SpriteAnimation, Text } from '@tessera/render';
 import { describe, expect, it } from 'vitest';
 import { parseScene, type SceneIO } from './parse';
 import { build, currentScene, loadScene, reload, sceneGame, spawnPrefab } from './scene';
 
 const Speed = component('Speed', () => ({ value: 1 }));
+const Label = component('Label', () => ({ file: '' }));
 const Score = resource('Score', () => ({ value: 0, best: 0 }));
 const order: string[] = [];
 const Walk = system('Walk', [mut(Transform2D), Speed], (w, _e, t, s) => {
   order.push('Walk');
   t.position.x += s.value * w.dt;
 });
-const script = { Speed, Score, Walk, helper: 42 };
+const script = { Speed, Label, Score, Walk, helper: 42 };
 
 function memoryIO(files: Record<string, string>): SceneIO {
   return {
@@ -54,7 +55,7 @@ entities:
   - name: Hero
     Transform2D: { position: [1, 2], rotation: 0.5 }
     Sprite: { image: ./hero.png, color: '#ff0000', columns: 4 }
-    SpriteAnimation: { frames: [0, 1] }
+    SpriteAnimation: { frames: [0, 1], clips: { idle: [0, 1], run: [2, 3] } }
     Speed: { value: 60 }
   - name: Coin
     prefab: Coin
@@ -74,6 +75,12 @@ async function load(over: Record<string, string> = {}) {
   return { w, io };
 }
 
+const loadError = (over: Record<string, string>) =>
+  load(over).then(
+    () => 'no error',
+    (e: Error) => e.message,
+  );
+
 describe('scene', () => {
   it('builds entities, prefabs, resources and systems from YAML', async () => {
     const { w } = await load();
@@ -86,6 +93,7 @@ describe('scene', () => {
     const s = w.get(hero, Sprite);
     expect(s?.image).toBe('url:/game/hero.png');
     expect(s?.color).toEqual({ r: 1, g: 0, b: 0, a: 1 });
+    expect(w.get(hero, SpriteAnimation)?.clips).toEqual({ idle: [0, 1], run: [2, 3] });
     expect(w.get(find(w, 'Coin'), Sprite)?.size).toEqual({ x: 0.5, y: 0.5 });
     expect(w.get(find(w, 'Coin'), Transform2D)?.position).toEqual({ x: 3, y: 0 });
     expect(w.resource(Score)).toEqual({ value: 0, best: 10 });
@@ -150,8 +158,14 @@ entities:
     expect(await bad(`${head}  - Transform2D:\n      postion: [1, 2]\n`)).toBe(
       '/game/scene.yaml:4: unknown field "postion" in Transform2D (did you mean position?) (fields: position, rotation, scale)',
     );
+    expect(await bad(`${head}  - Transform2D:\n      position: [1, 2]\n      rotation: x\n`)).toBe(
+      '/game/scene.yaml:5: Transform2D.rotation expects a number, got "x"',
+    );
     expect(await bad(`${head}  - Sprite: { color: 3 }\n`)).toContain(
-      'expects "#rrggbb" or [r, g, b, a]',
+      'expects "#rrggbb", "#rrggbbaa" or [r, g, b, a]',
+    );
+    expect(await bad(`${head}  - Sprite: { color: '#f80' }\n`)).toBe(
+      '/game/scene.yaml:3: Sprite.color expects "#rrggbb", "#rrggbbaa" or [r, g, b, a], got "#f80"',
     );
     expect(await bad(`${head}  - Sprite: { layer: up }\n`)).toContain(
       'Sprite.layer expects a number',
@@ -159,6 +173,15 @@ entities:
     expect(await bad(`${head}  - Sprite: { flipX: 1 }\n`)).toContain('expects true or false');
     expect(await bad(`${head}  - Sprite: { image: 3 }\n`)).toContain('expects a string');
     expect(await bad(`${head}  - SpriteAnimation: { frames: 3 }\n`)).toContain('expects a list');
+    expect(await bad(`${head}  - SpriteAnimation: { clips: 3 }\n`)).toContain(
+      'SpriteAnimation.clips expects { name: [numbers], ... }',
+    );
+    expect(await bad(`${head}  - SpriteAnimation: { clips: { idle: ~ } }\n`)).toBe(
+      '/game/scene.yaml:3: SpriteAnimation.clips.idle expects a list of numbers, got null',
+    );
+    expect(await bad(`${head}  - SpriteAnimation: { clips: { idle: [a] } }\n`)).toContain(
+      'SpriteAnimation.clips.idle expects a list of numbers, got ["a"]',
+    );
     expect(await bad(`${head}  - Transform2D: { position: 3 }\n`)).toContain('expects { x, y }');
     expect(await bad(`${head}  - Transform2D: { position: [a, b] }\n`)).toContain(
       'expects numbers',
@@ -265,6 +288,56 @@ entities:
     );
   });
 
+  it('keeps live state on unnamed entities when another kind is inserted above', async () => {
+    const scene = 'dimension: 2d\nprefabs: { Coin: ./coin.yaml }\nentities:\n  - prefab: Coin\n';
+    const { w } = await load({ '/game/scene.yaml': scene });
+    const coin = find(w, '');
+    const edited = scene.replace('entities:\n', 'entities:\n  - Transform2D: {}\n');
+    reload(
+      w,
+      await parseScene('/game/scene.yaml', memoryIO({ ...files, '/game/scene.yaml': edited })),
+    );
+    expect(w.alive(coin)).toBe(true);
+    expect(w.has(coin, Sprite)).toBe(true);
+  });
+
+  it('spawns prefab children and prefabs that extend another', async () => {
+    const scene = `dimension: 2d
+prefabs:
+  Ship:
+    Transform2D: {}
+    children:
+      - { name: Gun, Transform2D: { position: [1, 0] } }
+  BigShip:
+    prefab: Ship
+    Sprite: { size: [3, 3] }
+    children: [{ name: Flag, Transform2D: {} }]
+entities:
+  - { name: S, prefab: BigShip }
+`;
+    const { w } = await load({ '/game/scene.yaml': scene });
+    const s = find(w, 'S');
+    expect(w.get(s, Sprite)?.size).toEqual({ x: 3, y: 3 });
+    expect(w.get(find(w, 'Gun'), Parent)?.entity).toBe(s);
+    expect(w.get(find(w, 'Flag'), Parent)?.entity).toBe(s);
+    const e = spawnPrefab(w, 'Ship');
+    const kids = [...w.entities()].filter((k) => w.get(k, Parent)?.entity === e);
+    expect(kids.map((k) => w.nameOf(k))).toEqual(['Gun']);
+    expect(
+      await loadError({
+        '/game/scene.yaml':
+          'dimension: 2d\nprefabs:\n  A: { prefab: B }\n  B: { Transform2D: {} }\n',
+      }),
+    ).toBe(
+      '/game/scene.yaml:3: unknown prefab "B" (a prefab can only extend prefabs declared above it)',
+    );
+    expect(
+      await loadError({
+        '/game/scene.yaml': 'dimension: 2d\nprefabs:\n  A:\n    children: [{ Collider: {} }]\n',
+      }),
+    ).toContain('Collider on a child entity');
+  });
+
   it('switches scenes at the end of the step, keeping chosen resources', async () => {
     const level2 =
       'dimension: 2d\nscripts: [./game.ts]\nsystems: [Walk]\nentities:\n  - { name: Boss, Transform2D: {}, Speed: {} }\n';
@@ -299,12 +372,6 @@ entities:
     ).rejects.toThrow('scene.yaml:2: /game/b.yaml is 3d, scenes must all be 2d');
   });
 
-  const loadError = (over: Record<string, string>) =>
-    load(over).then(
-      () => 'no error',
-      (e: Error) => e.message,
-    );
-
   it('resolves prefab asset paths against the prefab file, placed or spawned', async () => {
     const { w } = await load({
       '/game/scene.yaml':
@@ -323,13 +390,14 @@ entities:
     // Displayed text and root paths (served as is) are not files to check.
     const other = {
       '/game/scene.yaml':
-        'dimension: 2d\nentities:\n  - Text: { text: save.png }\n    Sprite: { image: /hero.png }\n',
+        'dimension: 2d\nscripts: [./game.ts]\nsystems: [Walk]\nentities:\n  - Text: { text: save.png }\n    Sprite: { image: /hero.png }\n  - Label: { file: a.png }\n',
     };
     const w = new World();
     const none = { ...memoryIO(other), exists: () => false };
     await build(w, await parseScene('/game/scene.yaml', none), none);
     expect(w.get(find(w, ''), Text)?.text).toBe('save.png');
     expect(w.get(find(w, ''), Sprite)?.image).toBe('/hero.png');
+    expect(dump(w)).toContain('Label{file:"a.png"}');
   });
 
   it('rejects physics on a child entity at load', async () => {
@@ -439,5 +507,14 @@ entities:
     expect(w.get(spawnPrefab(w, 'Coin', { Sprite: { color: red } }), Sprite)?.color).toEqual(red);
     expect(() => spawnPrefab(w, 'Con')).toThrow('unknown prefab "Con" (did you mean Coin?)');
     expect(() => spawnPrefab(new World(), 'Coin')).toThrow('no scene loaded');
+  });
+
+  it('copies open records per spawned entity', async () => {
+    const { w } = await load({
+      '/game/coin.yaml': 'SpriteAnimation: { clips: { spin: [0, 1] } }\n',
+    });
+    const a = w.get(spawnPrefab(w, 'Coin'), SpriteAnimation);
+    a?.clips.spin?.push(2);
+    expect(w.get(spawnPrefab(w, 'Coin'), SpriteAnimation)?.clips).toEqual({ spin: [0, 1] });
   });
 });

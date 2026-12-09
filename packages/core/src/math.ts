@@ -209,14 +209,16 @@ const scratch = m4();
 
 const c = (r = 1, g = 1, b = 1, a = 1): Color => ({ r, g, b, a });
 export const color = Object.assign(c, {
-  /** `color.hex('#ff8800')` or `color.hex(0xff8800)`; channels in 0..1. */
+  /** `color.hex('#ff8800')`, `color.hex('#ff880080')` (alpha) or `color.hex(0xff8800)`; channels in 0..1. */
   hex: (hex: string | number, out = c()) => {
-    const n = typeof hex === 'number' ? hex : Number.parseInt(hex.replace('#', ''), 16);
-    if (!Number.isFinite(n)) throw new Error(`color.hex: invalid hex color "${hex}"`);
+    const s = typeof hex === 'number' ? '' : hex.replace('#', '');
+    if (typeof hex === 'string' && !/^([0-9a-f]{6}|[0-9a-f]{8})$/i.test(s))
+      throw new Error(`color.hex: invalid hex color "${hex}" (use "#rrggbb" or "#rrggbbaa")`);
+    const n = typeof hex === 'number' ? hex : Number.parseInt(s.slice(0, 6), 16);
     out.r = ((n >> 16) & 255) / 255;
     out.g = ((n >> 8) & 255) / 255;
     out.b = (n & 255) / 255;
-    out.a = 1;
+    out.a = s.length === 8 ? Number.parseInt(s.slice(6), 16) / 255 : 1;
     return out;
   },
   lerp: (a: Color, b: Color, t: number, out = c()) => {

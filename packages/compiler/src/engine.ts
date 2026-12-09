@@ -54,12 +54,21 @@ export const ENGINE: Record<string, StructInfo> = table({
     friction: 'float',
     restitution: 'float',
     density: 'float',
+    layer: 'string',
+    mask: 'string',
   }),
   Collision: s('event', '@tessera/physics', {
     a: 'Entity',
     b: 'Entity',
     started: 'bool',
     sensor: 'bool',
+    normal: 'vec3',
+  }),
+  Contact: s('struct', '@tessera/physics', {
+    other: 'Entity',
+    started: 'bool',
+    sensor: 'bool',
+    normal: 'vec3',
   }),
   Sprite: s('component', '@tessera/render', {
     image: 'string',
@@ -74,7 +83,13 @@ export const ENGINE: Record<string, StructInfo> = table({
     align: 'string',
     screen: 'bool',
   }),
-  SpriteAnimation: s('component', '@tessera/render', { fps: 'float', loop: 'bool', time: 'float' }),
+  SpriteAnimation: s('component', '@tessera/render', {
+    fps: 'float',
+    loop: 'bool',
+    time: 'float',
+    clip: 'string',
+    done: 'bool',
+  }),
   Text: s('component', '@tessera/render', {
     text: 'string',
     size: 'float',
@@ -124,6 +139,7 @@ export const ENGINE: Record<string, StructInfo> = table({
     size: 'float',
     endSize: 'float',
     max: 'int',
+    layer: 'float',
   }),
   Mesh: s('component', '@tessera/render', {
     shape: 'string',

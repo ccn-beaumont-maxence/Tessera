@@ -33,6 +33,9 @@ const shapeDesc = (shape: Shape, size: Point) => {
 
 const pose = (w: World, e: Entity) =>
   w.get(e, Transform2D) ?? missingTransform(e, w, 'Transform2D');
+/** Scratch vectors (Rapier copies them). */
+const target = { x: 0, y: 0 };
+const normal = { x: 0, y: 0 };
 
 export class Physics2D extends Backend<R.RigidBody, R.Collider> {
   private readonly rw: R.World;
@@ -56,8 +59,9 @@ export class Physics2D extends Backend<R.RigidBody, R.Collider> {
     return this.rw.createRigidBody(desc);
   }
 
-  protected createCollider(_e: Entity, c: ColliderData, body: R.RigidBody): R.Collider {
+  protected createCollider(c: ColliderData, groups: number, body: R.RigidBody): R.Collider {
     const desc = shapeDesc(c.shape, c.size)
+      .setCollisionGroups(groups)
       .setSensor(c.sensor)
       .setFriction(c.friction)
       .setRestitution(c.restitution)
@@ -73,8 +77,10 @@ export class Physics2D extends Backend<R.RigidBody, R.Collider> {
     hw: number,
     hh: number,
     friction: number,
+    groups: number,
   ) {
     const desc = R.ColliderDesc.cuboid(hw, hh)
+      .setCollisionGroups(groups)
       .setTranslation(x, y)
       .setFriction(friction)
       .setActiveEvents(R.ActiveEvents.COLLISION_EVENTS);
@@ -85,7 +91,8 @@ export class Physics2D extends Backend<R.RigidBody, R.Collider> {
     throw new Error('Terrain is 3D only: use a Tilemap for 2D ground');
   }
 
-  protected updateCollider(col: R.Collider, c: ColliderData): void {
+  protected updateCollider(col: R.Collider, c: ColliderData, groups: number): void {
+    col.setCollisionGroups(groups);
     col.setSensor(c.sensor);
     col.setFriction(c.friction);
     col.setRestitution(c.restitution);
@@ -108,7 +115,9 @@ export class Physics2D extends Backend<R.RigidBody, R.Collider> {
     if (rb && rec.type === 'kinematic') {
       // Move (not teleport) to Transform + velocity * dt: Rapier derives the speed that carries riders.
       const v = rb.velocity;
-      rec.body.setNextKinematicTranslation({ x: p.x + v.x * w.dt, y: p.y + v.y * w.dt });
+      target.x = p.x + v.x * w.dt;
+      target.y = p.y + v.y * w.dt;
+      rec.body.setNextKinematicTranslation(target);
       rec.body.setNextKinematicRotation(t.rotation + rb.angularVelocity.z * w.dt);
     } else {
       if (p.x !== l.x || p.y !== l.y) rec.body.setTranslation(p, true);
@@ -128,8 +137,14 @@ export class Physics2D extends Backend<R.RigidBody, R.Collider> {
     if (rec.type !== 'kinematic' && (relock || rb.angularVelocity.z !== rec.av.z)) {
       rec.body.setAngvel(rec.lock ? 0 : rb.angularVelocity.z, true);
     }
-    rec.body.setGravityScale(rb.gravityScale, false);
-    rec.body.setLinearDamping(rb.linearDamping);
+    if (rb.gravityScale !== rec.gs) {
+      rec.gs = rb.gravityScale;
+      rec.body.setGravityScale(rec.gs, true);
+    }
+    if (rb.linearDamping !== rec.ld) {
+      rec.ld = rb.linearDamping;
+      rec.body.setLinearDamping(rec.ld);
+    }
   }
 
   protected simulate(w: World, onEvent: (h1: number, h2: number, started: boolean) => void) {
@@ -157,6 +172,24 @@ export class Physics2D extends Backend<R.RigidBody, R.Collider> {
     return this.rw.getCollider(handle)?.isSensor() ?? false;
   }
 
+  protected contactNormal(h1: number, h2: number, out: Vec3): void {
+    const c1 = this.rw.getCollider(h1);
+    const c2 = this.rw.getCollider(h2);
+    if (!c1 || !c2) return;
+    this.rw.contactPair(c1, c2, (m, flipped) => {
+      if (out.x !== 0 || out.y !== 0 || out.z !== 0 || m.numContacts() === 0) return;
+      const n = m.normal(normal);
+      const s = flipped ? -1 : 1;
+      out.x = n.x * s + 0;
+      out.y = n.y * s + 0;
+      out.z = 0;
+    });
+  }
+
+  protected scaleOf(w: World, e: Entity): Point {
+    return pose(w, e).scale;
+  }
+
   dispose(): void {
     this.queue.free();
     this.rw.free();
@@ -167,8 +200,9 @@ export class Physics2D extends Backend<R.RigidBody, R.Collider> {
     const d = { x: dir.x / len, y: dir.y / len };
     const exclude = opts.exclude === undefined ? undefined : this.recs.get(opts.exclude)?.body;
     const flags = opts.sensors ? undefined : R.QueryFilterFlags.EXCLUDE_SENSORS;
+    const groups = this.queryGroups(opts.mask);
     const ray = new R.Ray({ x: origin.x, y: origin.y }, d);
-    const hit = this.rw.castRayAndGetNormal(ray, max, true, flags, undefined, undefined, exclude);
+    const hit = this.rw.castRayAndGetNormal(ray, max, true, flags, groups, undefined, exclude);
     if (!hit) return null;
     const s = hit.timeOfImpact;
     return {
@@ -179,12 +213,20 @@ export class Physics2D extends Backend<R.RigidBody, R.Collider> {
     };
   }
 
-  overlap(shape: Shape, size: Point, position: Point): Entity[] {
+  overlap(shape: Shape, size: Point, position: Point, mask: string): Entity[] {
     const out: Entity[] = [];
-    this.rw.intersectionsWithShape(position, 0, shapeDesc(shape, size).shape, (c) => {
-      out.push(this.entityOf(c));
-      return true;
-    });
+    const groups = this.queryGroups(mask, 'overlap');
+    this.rw.intersectionsWithShape(
+      position,
+      0,
+      shapeDesc(shape, size).shape,
+      (c) => {
+        out.push(this.entityOf(c));
+        return true;
+      },
+      undefined,
+      groups,
+    );
     return out;
   }
 }

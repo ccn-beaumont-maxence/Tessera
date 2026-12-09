@@ -11,14 +11,19 @@ TypeScript) ou en TypeScript. Objectif : peu de tokens par jeu, réussite au pre
    `scene.yaml` + `game.tess`. Découper par fonctionnalité avec `using "./enemy.tess";`
    (voir `examples/platformer/enemy.tess`).
 3. Vérifier sans navigateur, à chaque modification :
-   - `pnpm exec tess run <scene.yaml> --frames 120 --dump` : état final, une ligne par entité ;
-   - `pnpm exec tess run <scene.yaml> --frames 120 --screenshot out.png` : image à regarder ;
+   - `pnpm exec tess run <scene.yaml> --frames 120 --dump` : état final, une ligne par entité
+     (au-delà de 10 entités du même nom : une ligne `Nom xN more` ; `--filter Player` liste les lignes contenant le texte) ;
+   - `pnpm exec tess run <scene.yaml> --frames 120 --press move.right@0-60 --press jump@30 --dump` :
+     entrée tenue des frames 0 à 59, saut à la frame 30 (action, `action.direction` ou code de touche) ;
+   - `pnpm exec tess run <scene.yaml> --frames 120 --screenshot out.png` : image à regarder (accepte `--press`) ;
    - `pnpm exec tess test` : tests Vitest du projet (`.tess` supporté).
 4. Les erreurs sont sur une ligne, au format `fichier:ligne: message`, avec la correction à faire.
 5. Pour un jeu en cours d'exécution, utiliser le serveur MCP `tessera` (ci-dessous).
 
-Tests headless d'un jeu : `loadExample` (`examples/load.ts`), `runFrames`, `dump`, `find`,
-`assertComponent` (`@tessera/headless`), `press`/`release` (`@tessera/input` ; action, `move.left` ou code de touche). Voir
+Tests headless d'un jeu : `loadWorld(path, seed?)` (`@tessera/cli`, monde prêt après setup ;
+`loadExample` de `examples/load.ts` l'enveloppe pour les exemples), `runFrames`, `dump(world, filter?)`, `find`,
+`assertComponent` (`@tessera/headless`), `press`/`release` (`@tessera/input` ; action, `move.left` ou code de touche),
+`point(world, x, y)` (pointeur en coordonnées écran -1..1, y vers le haut). Voir
 `examples/platformer/platformer.test.ts`.
 
 ## Serveur MCP
@@ -26,8 +31,12 @@ Tests headless d'un jeu : `loadExample` (`examples/load.ts`), `runFrames`, `dump
 `node packages/mcp/bin/tess-mcp.js [scene.yaml] [--headed]` lance le jeu dans Chromium.
 Outils : `open` (choisir le jeu), `state`, `inspect`, `set`, `step`, `run`, `input`,
 `screenshot`, `logs`, `reload`. Le jeu se met en pause sur une erreur d'exécution.
+Le jeu s'ouvre en pause à la frame 0 : `step N` donne le même état que `tess run --frames N` ; `run` le lance en temps réel.
+Après une modification du YAML, appeler `reload`.
 `input` prend une action (`jump`), une direction d'action d'axe (`move.left`) ou un code de touche
-(`ArrowLeft`) ; un nom inconnu est une erreur.
+(`ArrowLeft`) ; un nom inconnu est une erreur. `at: [x, y]` déplace d'abord le pointeur (-1..1, (-1,-1) en bas à gauche) ;
+`name: "pointer"` ne fait que le déplacer. Ex. clic : `{name: "MouseLeft", down: true, at: [0.2, 0.5]}`.
+`inspect` renvoie `#id Nom` puis une ligne par composant, tous les champs (valeurs arrondies comme `state`).
 Déjà configuré pour Claude Code (`.mcp.json`) et Cursor (`.cursor/mcp.json`). Pour Codex,
 dans `~/.codex/config.toml` :
 

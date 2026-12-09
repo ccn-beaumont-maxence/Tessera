@@ -75,21 +75,41 @@ export const Text = component('Text', () => ({
   billboard: false,
 }));
 
-/** Plays spritesheet frames (indices, row-major from top-left) at `fps`. */
+/**
+ * Plays spritesheet frames (indices, row-major from top-left) at `fps`. With `clips`
+ * (name -> frames), setting `clip` plays that clip from its start. `done` turns true when a
+ * non-looping clip has shown its last frame.
+ */
 export const SpriteAnimation = component('SpriteAnimation', () => ({
   frames: [0] as number[],
   fps: 10,
   loop: true,
   time: 0,
+  clips: {} as Record<string, number[]>,
+  clip: '',
+  done: false,
 }));
 
 export const SpriteAnimate = system(
   'SpriteAnimate',
   [mut(Sprite), mut(SpriteAnimation)],
   (w, _e, sprite, anim) => {
+    if (anim.clip) {
+      const frames = anim.clips[anim.clip];
+      if (!frames) {
+        const names = Object.keys(anim.clips).join(', ');
+        throw new Error(`SpriteAnimation: no clip "${anim.clip}" (clips: ${names})`);
+      }
+      // `frames` holds the playing clip, so a new clip restarts from its first frame.
+      if (anim.frames !== frames) {
+        anim.frames = frames;
+        anim.time = 0;
+      }
+    }
     anim.time += w.dt;
     const n = anim.frames.length;
     const i = Math.floor(anim.time * anim.fps);
+    anim.done = !anim.loop && i >= n;
     sprite.frame = anim.frames[anim.loop ? i % n : Math.min(i, n - 1)] ?? 0;
   },
 );

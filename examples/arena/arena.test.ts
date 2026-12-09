@@ -54,7 +54,7 @@ describe('arena', () => {
       press(w, 'fire');
       press(w, 'KeyW');
       runFrames(w, 600);
-      return dump(w);
+      return dump(w, '');
     };
     expect(await play(3)).toBe(await play(3));
     expect(await play(3)).not.toBe(await play(4));

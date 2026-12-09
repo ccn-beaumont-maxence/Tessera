@@ -17,6 +17,7 @@
     "@tessera/compiler": "workspace:*",
     "@tessera/core": "workspace:*",
     "@tessera/headless": "workspace:*",
+    "@tessera/input": "workspace:*",
     "@tessera/render": "workspace:*",
     "@tessera/scene": "workspace:*",
     "playwright": "^1.64.0",

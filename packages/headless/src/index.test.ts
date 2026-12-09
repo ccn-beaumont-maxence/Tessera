@@ -50,10 +50,22 @@ describe('headless', () => {
   });
 
   it('is deterministic for a given seed', () => {
-    expect(dump(simulate(42))).toBe(dump(simulate(42)));
-    expect(dump(simulate(42))).not.toBe(dump(simulate(43)));
+    expect(dump(simulate(42), '')).toBe(dump(simulate(42), ''));
+    expect(dump(simulate(42), '')).not.toBe(dump(simulate(43), ''));
     expect(dump(simulate(42)).split('\n')).toHaveLength(8);
     expect(dump(simulate(42)).split('\n')[1]).toMatch(/^@Stats\{bounces:\d+\}$/);
+  });
+
+  it('lists 10 entities per name unless filtered', () => {
+    const w = new World();
+    for (let i = 0; i < 12; i++) w.spawn(i === 5 ? 'Player' : 'Part');
+    const lines = dump(w).split('\n');
+    expect(lines).toHaveLength(13);
+    expect(lines.slice(6, 8)).toEqual(['#6 Player', '#7 Part']);
+    expect(lines.slice(11)).toEqual(['#11 Part', 'Part x1 more (filter "Part" to list)']);
+    expect(dump(w, 'Part').split('\n')).toHaveLength(12);
+    expect(dump(w, 'Player').split('\n')).toEqual(['frame 0', '#6 Player']);
+    expect(dump(w, '').split('\n')).toHaveLength(13);
   });
 
   it('formats values compactly', () => {

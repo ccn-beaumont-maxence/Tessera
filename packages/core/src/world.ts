@@ -77,19 +77,36 @@ export function system<const Q extends readonly Term[]>(
   access: { reads?: readonly Access[]; writes?: readonly Access[] } = {},
 ): System {
   const f = fn as unknown as (w: World, e: Entity, ...c: unknown[]) => void;
+  let world: World | null = null;
+  // Built once, not per run: a system runs every step.
+  const each = ((e: Entity, a, b, c, d, g, h, i, j) =>
+    f(world as World, e, a, b, c, d, g, h, i, j)) as Fixed as never;
   return {
     name,
     reads: [...terms.filter((t) => !('mut' in t)).map(typeOf), ...(access.reads ?? [])],
     writes: [...terms.filter((t) => 'mut' in t).map(typeOf), ...(access.writes ?? [])],
-    run: (world) =>
-      world.each(terms, ((e: Entity, a, b, c, d, g, h, i, j) =>
-        f(world, e, a, b, c, d, g, h, i, j)) as Fixed as never),
+    run: (w) => {
+      world = w;
+      w.each(terms, each);
+    },
   };
 }
 
 type Fixed = (e: Entity, ...c: unknown[]) => void;
 
+/** A query's state for plain loops (see `World.query`). */
+export interface Query {
+  /** Entities to visit: indices below `count` (removed ones read as -1). */
+  ents: readonly Entity[];
+  count: number;
+  /** One per term: `stores[k].get(e)` is e's value, undefined if e lacks it. */
+  readonly stores: readonly { get(e: Entity): unknown }[];
+}
+
 const typeOf = (t: Term): ComponentType<unknown> => ('mut' in t ? t.mut : t);
+const compact = (s: Store) => {
+  if (s.holes > 0) s.compact();
+};
 
 /** Sparse set. While the world is iterating, removals leave holes (entity -1) compacted later. */
 class Store {
@@ -158,6 +175,8 @@ export class World {
   readonly dt = 1 / 60;
   frame = 0;
   time = 0;
+  /** RNG seed given at construction (other seeded streams derive from it). */
+  readonly seed: number;
   readonly rng: Rng;
 
   private nextId = 1;
@@ -167,9 +186,17 @@ export class World {
   private readonly queues = new Map<EventType<unknown>, { cur: unknown[]; prev: unknown[] }>();
   private systems: System[] = [];
   private locked = 0;
+  /** each() scratch per nesting depth: its stores and the current entity's values. */
+  private readonly scratch: { stores: Store[]; c: unknown[] }[] = [];
+  /** Weak: a fresh terms array per call (TS callers) is collected with its entry. */
+  private readonly queries = new WeakMap<
+    readonly Term[],
+    { ents: Entity[]; count: number; stores: Store[] }
+  >();
 
   constructor(options: { seed?: number } = {}) {
-    this.rng = new Rng(options.seed ?? 1);
+    this.seed = options.seed ?? 1;
+    this.rng = new Rng(this.seed);
   }
 
   spawn(name = ''): Entity {
@@ -246,12 +273,21 @@ export class World {
     if (n === 0 || n > MAX_TERMS) {
       throw new Error(`each: expected 1 to ${MAX_TERMS} components, got ${n}`);
     }
-    const stores = terms.map((t) => this.store(typeOf(t)));
-    let driver = stores[0] as Store;
-    for (const s of stores) if (s.ents.length < driver.ents.length) driver = s;
-    const c: unknown[] = new Array(MAX_TERMS);
+    let f = this.scratch[this.locked];
+    if (!f) {
+      f = { stores: new Array<Store>(MAX_TERMS), c: new Array<unknown>(MAX_TERMS) };
+      this.scratch.push(f);
+    }
+    const { stores, c } = f;
+    let driver = this.store(typeOf(terms[0] as Term));
+    for (let k = 0; k < n; k++) {
+      const s = this.store(typeOf(terms[k] as Term));
+      stores[k] = s;
+      if (s.ents.length < driver.ents.length) driver = s;
+    }
+    for (let k = n; k < MAX_TERMS; k++) c[k] = undefined;
     const call = fn as (e: Entity, ...c: unknown[]) => void;
-    this.locked++;
+    this.lock();
     try {
       const len = driver.ents.length;
       outer: for (let i = 0; i < len; i++) {
@@ -266,8 +302,42 @@ export class World {
         call(e, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
       }
     } finally {
-      if (--this.locked === 0) for (const s of this.stores.values()) if (s.holes > 0) s.compact();
+      this.unlock();
     }
+  }
+
+  /**
+   * Loop form of each(), allocation-free (compiled Tess range-for): between lock() and unlock(),
+   * visit `ents[i]` for i < `count` and skip entities a store lacks. The result is cached per
+   * `terms` array (pass the same one each time) and refreshed per call: copy `ents` and `count`
+   * before running a nested query on the same terms.
+   */
+  query(terms: readonly Term[]): Query {
+    const n = terms.length;
+    if (n === 0) throw new Error('query: expected at least 1 component');
+    let q = this.queries.get(terms);
+    if (!q) {
+      q = { ents: [], count: 0, stores: new Array<Store>(n) };
+      this.queries.set(terms, q);
+    }
+    let driver = this.store(typeOf(terms[0] as Term));
+    for (let k = 0; k < n; k++) {
+      const s = this.store(typeOf(terms[k] as Term));
+      q.stores[k] = s;
+      if (s.ents.length < driver.ents.length) driver = s;
+    }
+    q.ents = driver.ents;
+    q.count = driver.ents.length;
+    return q;
+  }
+
+  /** While locked, removals leave holes so running loops stay valid (see query()). */
+  lock(): void {
+    this.locked++;
+  }
+
+  unlock(): void {
+    if (--this.locked === 0) this.stores.forEach(compact);
   }
 
   /** Global singleton, created from its defaults on first access. */

@@ -85,7 +85,7 @@ describe('platformer', () => {
         release(w, 'jump');
         runFrames(w, 30);
       }
-      return dump(w);
+      return dump(w, '');
     };
     expect(await play()).toBe(await play());
   });

@@ -13,6 +13,7 @@ import {
   particlesOf,
   type Quat,
   quat,
+  type Term,
   Terrain,
   type TerrainData,
   Tilemap,
@@ -29,6 +30,7 @@ import {
   type World,
 } from '@tessera/core';
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -103,6 +105,8 @@ interface TerrainNode extends Node<THREE.Mesh<THREE.BufferGeometry, THREE.MeshSt
   /** Tracks drawn as raised strips (see trackSegment), grown as `terrainTrack` adds segments. */
   tracks: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
   drawn: number;
+  /** terrainTracks array drawn; a new one (old segments dropped) forces a full redraw. */
+  segs: readonly number[] | null;
 }
 
 /** Flat-shaded triangles, each colored by its steepness. */
@@ -152,6 +156,9 @@ const PROFILE = [
 const LIFT = 0.02;
 /** Floats per track segment: 5 quads of 2 triangles. */
 const TRACK_FLOATS = (PROFILE.length - 1) * 6 * 3;
+
+const CAM2 = [Transform2D, Camera2D] as const;
+const CAM3 = [Transform3D, Camera3D] as const;
 
 /** Corners of each profile quad: (segment end, profile point offset). */
 const QUAD = [0, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1];
@@ -203,9 +210,19 @@ function trackSegment(
 interface ParticleNode
   extends Node<THREE.InstancedMesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>> {
   max: number;
+  alpha: THREE.InstancedBufferAttribute;
+}
+
+/** instanceColor carries rgb only: an `instanceAlpha` attribute fades each particle. */
+function fadeAlpha(shader: THREE.WebGLProgramParametersWithUniforms): void {
+  shader.vertexShader = `attribute float instanceAlpha;\n${shader.vertexShader}`.replace(
+    '#include <color_vertex>',
+    '#include <color_vertex>\nvColor.a = instanceAlpha;',
+  );
 }
 
 interface TextNode extends Node<THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>> {
+  /** Only grows (power-of-two sizes): changing text redraws in place and reuses the texture. */
   canvas: HTMLCanvasElement;
   align: string;
   /** Width / height of the drawn text block, and its line count. */
@@ -222,22 +239,35 @@ function canvasTexture(canvas: HTMLCanvasElement): THREE.CanvasTexture {
   return map;
 }
 
-/** Rasterizes white text (tinted by the material); returns width/height and line count. */
+const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
+
+/**
+ * Rasterizes white text (tinted by the material) into the canvas's top-left corner; returns
+ * width/height, line count, the used fraction of the canvas, and whether the canvas grew.
+ */
 function drawText(canvas: HTMLCanvasElement, text: string, align: string) {
   const lines = text.split('\n');
   const font = `bold ${LINE_PX * 0.8}px sans-serif`;
   const ctx = canvas.getContext('2d') as CanvasRenderingContext2D;
   ctx.font = font;
-  const w = Math.ceil(Math.max(1, ...lines.map((l) => ctx.measureText(l).width))) + 4;
-  canvas.width = w;
-  canvas.height = LINE_PX * lines.length;
+  let w = 1;
+  for (const l of lines) w = Math.max(w, ctx.measureText(l).width);
+  w = Math.ceil(w) + 4;
+  const h = LINE_PX * lines.length;
+  const grew = w > canvas.width || h > canvas.height;
+  if (grew) {
+    canvas.width = Math.max(canvas.width, pow2(w));
+    canvas.height = Math.max(canvas.height, pow2(h));
+  } else ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.font = font; // resizing resets the context state
   ctx.fillStyle = '#fff';
   ctx.textBaseline = 'middle';
   ctx.textAlign = align === 'left' ? 'left' : align === 'right' ? 'right' : 'center';
   const x = align === 'left' ? 2 : align === 'right' ? w - 2 : w / 2;
-  for (const [i, l] of lines.entries()) ctx.fillText(l, x, LINE_PX * (i + 0.5));
-  return { aspect: w / canvas.height, lines: lines.length };
+  for (let i = 0; i < lines.length; i++) ctx.fillText(lines[i] as string, x, LINE_PX * (i + 0.5));
+  const u = w / canvas.width;
+  const v = h / canvas.height;
+  return { aspect: w / h, lines: lines.length, u, v, grew };
 }
 
 const UNIT: Record<string, () => THREE.BufferGeometry> = {
@@ -254,6 +284,35 @@ const UNIT: Record<string, () => THREE.BufferGeometry> = {
 const FACETED = new Set(['cone', 'ico']);
 
 const ORIGIN2 = Transform2D.create();
+
+/** Directional shadows cover a box this wide (m), centered ahead of the camera. */
+const SHADOW_SIZE = 60;
+
+/** Sharper shadows over a box that `aimShadow` keeps around the view. */
+function setupShadow(light: THREE.DirectionalLight): void {
+  light.castShadow = true;
+  const { shadow } = light;
+  shadow.mapSize.set(2048, 2048);
+  shadow.normalBias = 0.02;
+  const cam = shadow.camera;
+  cam.left = cam.bottom = -SHADOW_SIZE / 2;
+  cam.right = cam.top = SHADOW_SIZE / 2;
+  cam.near = 0.5;
+  cam.far = SHADOW_SIZE * 3;
+}
+
+/** Keeps the light's direction `dir` (normalized) but centers its shadow box on `center`. */
+// ponytail: no texel snapping, so shadow edges can shimmer while the camera moves.
+function aimShadow(light: THREE.DirectionalLight, dir: THREE.Vector3, center: THREE.Vector3) {
+  light.target.position.copy(center);
+  light.position.copy(center).addScaledVector(dir, -SHADOW_SIZE);
+}
+
+/** Shortest signed angle from a to b, in (-π, π]. */
+const angleDelta = (a: number, b: number) => {
+  const d = (b - a) % (2 * Math.PI);
+  return d > Math.PI ? d - 2 * Math.PI : d <= -Math.PI ? d + 2 * Math.PI : d;
+};
 
 const setColor = (target: THREE.Color, c: Color) =>
   target.setRGB(c.r, c.g, c.b, THREE.SRGBColorSpace);
@@ -291,6 +350,7 @@ export class Renderer {
     bloom: UnrealBloomPass;
     w: number;
     h: number;
+    dpr: number;
   };
   private bloom = 0;
   private readonly w2 = Transform2D.create();
@@ -298,20 +358,25 @@ export class Renderer {
   private readonly w3 = Transform3D.create();
   private readonly up3 = Transform3D.create();
   private readonly size = new THREE.Vector2();
+  private readonly sun = new THREE.DirectionalLight(0xffffff, 2);
+  private readonly sunDir = new THREE.Vector3(-5, -10, -7).normalize();
+  private readonly lightDir = new THREE.Vector3();
+  /** Point the shadow box is centered on (ahead of the 3D camera). */
+  private readonly view = new THREE.Vector3();
+  /** Reflections for metallic meshes, made on first use (none in the scene otherwise). */
+  private env?: THREE.Texture;
 
   constructor(
     private readonly world: World,
     canvas: HTMLCanvasElement,
     private readonly dimension: '2d' | '3d',
   ) {
-    this.gl = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
-    this.gl.setPixelRatio(globalThis.devicePixelRatio ?? 1);
+    this.gl = new THREE.WebGLRenderer({ canvas, antialias: true });
     this.gl.shadowMap.enabled = true;
     this.scene.background = this.background;
-    const sun = new THREE.DirectionalLight(0xffffff, 2);
-    sun.position.set(5, 10, 7);
-    sun.castShadow = true;
-    this.defaultLights.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1), sun);
+    setupShadow(this.sun);
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x445566, 1);
+    this.defaultLights.add(hemi, this.sun, this.sun.target);
     this.scene.add(this.defaultLights);
     this.perspective.position.set(0, 5, 10);
     this.perspective.lookAt(0, 0, 0);
@@ -346,8 +411,8 @@ export class Renderer {
     this.syncSprites(alpha);
     this.syncTilemaps(alpha);
     this.syncTerrains();
-    this.syncLights(alpha);
     const camera = this.camera(alpha);
+    this.syncLights(alpha);
     this.syncTexts(alpha, camera);
     this.syncParticles(camera);
     if (this.bloom > 0) this.postProcess(camera);
@@ -360,7 +425,27 @@ export class Renderer {
     }
   }
 
+  /** Frees every GPU resource this renderer made; it must not render afterwards. */
   dispose(): void {
+    for (const nodes of [
+      this.meshes,
+      this.sprites,
+      this.lights,
+      this.texts,
+      this.tilemaps,
+      this.terrains,
+      this.particles,
+    ] as Map<Entity, Node<THREE.Object3D>>[]) {
+      for (const n of nodes.values()) this.drop(n);
+      nodes.clear();
+    }
+    for (const g of this.geometries.values()) g.dispose();
+    this.geometries.clear();
+    this.spriteGeometry.dispose();
+    this.sun.dispose();
+    this.env?.dispose();
+    this.post?.composer.dispose();
+    this.post?.bloom.dispose();
     this.gl.dispose();
   }
 
@@ -391,7 +476,7 @@ export class Renderer {
     const s = alpha < 1 ? this.prev.get(e) : undefined;
     out.position.x = s ? s.p.x + (t.position.x - s.p.x) * alpha : t.position.x;
     out.position.y = s ? s.p.y + (t.position.y - s.p.y) * alpha : t.position.y;
-    out.rotation = s ? s.a + (t.rotation - s.a) * alpha : t.rotation;
+    out.rotation = s ? s.a + angleDelta(s.a, t.rotation) * alpha : t.rotation;
     out.scale.x = t.scale.x;
     out.scale.y = t.scale.y;
     return out;
@@ -459,6 +544,8 @@ export class Renderer {
         mat.transparent = m.color.a < 1;
         mat.roughness = m.roughness;
         mat.metalness = m.metalness;
+        // Metals mirror their surroundings: with no environment they render almost black.
+        mat.envMap = m.metalness > 0 ? this.environment() : null;
         mat.emissive.copy(mat.color);
         mat.emissiveIntensity = m.emissive;
       }
@@ -486,6 +573,15 @@ export class Renderer {
     const d = u.action.getClip().duration || 1;
     u.action.time = a.loop ? ((a.time % d) + d) % d : Math.min(Math.max(a.time, 0), d);
     u.mixer.update(0);
+  }
+
+  private environment(): THREE.Texture {
+    if (!this.env) {
+      const pmrem = new THREE.PMREMGenerator(this.gl);
+      this.env = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      pmrem.dispose();
+    }
+    return this.env;
   }
 
   /** Group that receives a clone of the glTF scene once loaded. */
@@ -646,14 +742,16 @@ export class Renderer {
         tracks.frustumCulled = false; // drawn range grows; the terrain bounds it anyway
         obj.add(tracks);
         this.scene.add(obj);
-        n = { obj, key: '', stamp: 0, tracks, drawn: 0 };
+        n = { obj, key: '', stamp: 0, tracks, drawn: 0, segs: null };
         this.terrains.set(e, n);
       }
       n.stamp = this.stamp;
       n.obj.material.roughness = n.tracks.material.roughness = m.roughness;
       const segs = terrainTracks(this.world, e);
       const count = segs.length / TRACK_STRIDE;
-      if (m.heal > 0) n.drawn = 0; // fading tracks change every frame (few: healed ones are pruned)
+      // Fading tracks change every frame (few: healed ones are pruned); a new array = oldest dropped.
+      if (m.heal > 0 || segs !== n.segs) n.drawn = 0;
+      n.segs = segs;
       if (count > n.drawn || (m.heal > 0 && count === 0)) {
         const g = n.tracks.geometry;
         let pos = g.getAttribute('position') as THREE.BufferAttribute | undefined;
@@ -705,16 +803,20 @@ export class Renderer {
       if (!n || n.max !== p.max) {
         if (n) this.drop(n);
         const mat = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false });
-        const obj = new THREE.InstancedMesh(this.spriteGeometry, mat, p.max);
+        mat.onBeforeCompile = fadeAlpha;
+        const alpha = new THREE.InstancedBufferAttribute(new Float32Array(p.max), 1);
+        const geometry = new THREE.PlaneGeometry(1, 1).setAttribute('instanceAlpha', alpha);
+        const obj = new THREE.InstancedMesh(geometry, mat, p.max);
         obj.frustumCulled = false;
+        obj.setColorAt(0, this.tint); // instanceColor must exist when fadeAlpha's shader compiles
         this.scene.add(obj);
-        n = { obj, key: '', stamp: 0, max: p.max };
+        n = { obj, key: '', stamp: 0, max: p.max, alpha };
         this.particles.set(e, n);
       }
       n.stamp = this.stamp;
       const { obj } = n;
       obj.count = pool?.count ?? 0;
-      obj.material.opacity = p.color.a;
+      obj.renderOrder = p.layer;
       const d = this.dummy;
       d.quaternion.copy(camera.quaternion);
       const data = pool?.data;
@@ -734,8 +836,10 @@ export class Renderer {
           THREE.SRGBColorSpace,
         );
         obj.setColorAt(i, this.tint);
+        n.alpha.setX(i, c.a + (f.a - c.a) * k);
       }
       obj.instanceMatrix.needsUpdate = true;
+      n.alpha.needsUpdate = true;
       if (obj.instanceColor) obj.instanceColor.needsUpdate = true;
     });
     this.sweep(this.particles);
@@ -762,12 +866,19 @@ export class Renderer {
       const parent = t.screen ? this.hud : this.scene;
       if (obj.parent !== parent) parent.add(obj);
       if (n.key !== t.text || n.align !== t.align) {
-        Object.assign(n, drawText(n.canvas, t.text, t.align));
+        const d = drawText(n.canvas, t.text, t.align);
+        n.aspect = d.aspect;
+        n.lines = d.lines;
         n.key = t.text;
         n.align = t.align;
-        // A resized canvas needs a new GPU texture: three.js cannot grow one in place.
-        obj.material.map?.dispose();
-        obj.material.map = canvasTexture(n.canvas);
+        if (d.grew || !obj.material.map) {
+          // A resized canvas needs a new GPU texture: three.js cannot grow one in place.
+          obj.material.map?.dispose();
+          obj.material.map = canvasTexture(n.canvas);
+          obj.material.needsUpdate = true;
+        } else obj.material.map.needsUpdate = true;
+        obj.material.map.repeat.set(d.u, d.v);
+        obj.material.map.offset.set(0, 1 - d.v);
       }
       setColor(obj.material.color, t.color);
       obj.material.opacity = t.color.a;
@@ -810,11 +921,7 @@ export class Renderer {
               ? new THREE.PointLight()
               : new THREE.AmbientLight();
         if (obj instanceof THREE.DirectionalLight) {
-          obj.castShadow = true;
-          const cam = obj.shadow.camera;
-          // ponytail: fixed 40 m shadow box around the origin; follow the camera if levels get big.
-          cam.left = cam.bottom = -20;
-          cam.right = cam.top = 20;
+          setupShadow(obj);
           this.scene.add(obj.target);
         }
         this.scene.add(obj);
@@ -827,12 +934,14 @@ export class Renderer {
       const t = this.world.get(e, Transform3D);
       if (t) this.place3(e, t, alpha, n.obj);
       if (n.obj instanceof THREE.DirectionalLight) {
-        const fwd = n.obj.target.position.set(0, 0, -1).applyQuaternion(n.obj.quaternion);
-        fwd.add(n.obj.position);
+        // Directional: only its rotation matters; the shadow box follows the view.
+        this.lightDir.set(0, 0, -1).applyQuaternion(n.obj.quaternion);
+        aimShadow(n.obj, this.lightDir, this.view);
       }
     });
     this.sweep(this.lights);
     this.defaultLights.visible = count === 0;
+    aimShadow(this.sun, this.sunDir, this.view);
   }
 
   private camera(alpha: number): THREE.Camera {
@@ -842,12 +951,14 @@ export class Renderer {
       let half = 5;
       let x = 0;
       let y = 0;
-      this.world.each([Transform2D, Camera2D], (e, t, c) => {
-        half = Math.max(c.height, c.width / aspect) / 2;
-        const { position } = this.pose2(e, t, alpha);
+      const e2 = this.first(CAM2);
+      const c2 = e2 && this.world.get(e2, Camera2D);
+      if (e2 && c2) {
+        half = Math.max(c2.height, c2.width / aspect) / 2;
+        const { position } = this.pose2(e2, this.world.get(e2, Transform2D) as Pose2D, alpha);
         x = position.x;
         y = position.y;
-      });
+      }
       const o = this.ortho;
       o.left = -half * aspect;
       o.right = half * aspect;
@@ -859,22 +970,40 @@ export class Renderer {
     }
     const cam = this.perspective;
     this.bloom = 0;
-    this.world.each([Transform3D, Camera3D], (e, t, c) => {
+    const e3 = this.first(CAM3);
+    const c = e3 && this.world.get(e3, Camera3D);
+    if (e3 && c) {
+      const t = this.world.get(e3, Transform3D) as Pose3D;
       cam.fov = c.fov;
       cam.near = c.near;
       cam.far = c.far;
-      this.place3(e, t, alpha, cam);
+      this.place3(e3, t, alpha, cam);
       setColor(this.background, c.background);
       this.fog.color.copy(this.background);
       this.scene.fog = c.fog > 0 ? this.fog : null;
       this.fog.far = c.fog;
       this.fog.near = c.fog * 0.3;
       this.bloom = c.bloom;
-    });
+    }
     cam.aspect = aspect;
     cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
+    cam.getWorldDirection(this.view);
+    this.view.multiplyScalar(SHADOW_SIZE / 3).add(cam.position);
     return cam;
   }
+
+  /** The camera in use: the first one in entity order, as mouse() and the audio listener pick. */
+  private first(terms: readonly Term[]): Entity | 0 {
+    this.found = 0;
+    this.world.each(terms, this.pick);
+    return this.found;
+  }
+
+  private found: Entity | 0 = 0;
+  private readonly pick = (e: Entity): void => {
+    if (!this.found || e < this.found) this.found = e;
+  };
 
   private postProcess(camera: THREE.Camera): void {
     const size = this.gl.getSize(this.size);
@@ -885,12 +1014,14 @@ export class Renderer {
       composer.addPass(scene);
       composer.addPass(bloom);
       composer.addPass(new OutputPass());
-      this.post = { composer, scene, bloom, w: 0, h: 0 };
+      this.post = { composer, scene, bloom, w: 0, h: 0, dpr: 0 };
     }
     const p = this.post;
-    if (p.w !== size.x || p.h !== size.y) {
+    const dpr = this.gl.getPixelRatio();
+    if (p.w !== size.x || p.h !== size.y || p.dpr !== dpr) {
       p.w = size.x;
       p.h = size.y;
+      p.dpr = dpr;
       p.composer.setPixelRatio(this.gl.getPixelRatio());
       p.composer.setSize(size.x, size.y);
     }
@@ -900,6 +1031,9 @@ export class Renderer {
   }
 
   private resize(): void {
+    // Re-read each frame (monitor change, zoom); capped: 3x phones would draw 9x the pixels.
+    const dpr = Math.min(globalThis.devicePixelRatio ?? 1, 2);
+    if (this.gl.getPixelRatio() !== dpr) this.gl.setPixelRatio(dpr);
     const c = this.gl.domElement;
     const w = c.clientWidth;
     const h = c.clientHeight;
@@ -931,6 +1065,7 @@ export class Renderer {
   private drop(n: Node<THREE.Object3D>): void {
     n.obj.removeFromParent();
     if (n.obj instanceof THREE.DirectionalLight) n.obj.target.removeFromParent();
+    if (n.obj instanceof THREE.Light) n.obj.dispose(); // its shadow map
     if (n.obj instanceof THREE.Mesh) {
       if (
         n.obj.geometry !== this.spriteGeometry &&
@@ -946,5 +1081,7 @@ export class Renderer {
         (child.material as THREE.Material).dispose();
       }
     }
+    // Frees instanceMatrix/instanceColor GPU buffers (three releases them only on this event).
+    if (n.obj instanceof THREE.InstancedMesh) n.obj.dispose();
   }
 }

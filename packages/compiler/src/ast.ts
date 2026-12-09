@@ -1,4 +1,4 @@
-import type { Pos } from './lexer';
+import type { Pos } from './lexer.ts';
 
 export interface TypeRef extends Pos {
   name: string;

@@ -16,6 +16,7 @@
     "@tessera/core": "workspace:*",
     "@tessera/input": "workspace:*",
     "@tessera/physics": "workspace:*",
+    "@tessera/render": "workspace:*",
     "@tessera/scene": "workspace:*"
   },
   "devDependencies": {

@@ -1,5 +1,6 @@
 import {
   Parent,
+  quat,
   Terrain,
   Tilemap,
   Transform2D,
@@ -11,7 +12,16 @@ import {
 } from '@tessera/core';
 import { dump, find, runFrames } from '@tessera/headless';
 import { describe, expect, it } from 'vitest';
-import { addPhysics, Collider, Collision, overlap, RigidBody, raycast } from './index';
+import {
+  addPhysics,
+  Collider,
+  Collision,
+  type Contact,
+  contacts,
+  overlap,
+  RigidBody,
+  raycast,
+} from './index';
 
 type Dim = '2d' | '3d';
 const TF = (d: Dim) => (d === '2d' ? Transform2D : Transform3D) as typeof Transform3D;
@@ -61,7 +71,7 @@ describe.each<Dim>(['2d', '3d'])('physics %s', (dim) => {
     const run = async () => {
       const w = await scene(dim);
       runFrames(w, 120);
-      return dump(w);
+      return dump(w, '');
     };
     expect(await run()).toBe(await run());
   });
@@ -247,6 +257,111 @@ describe.each<Dim>(['2d', '3d'])('physics %s', (dim) => {
     runFrames(w, 2);
     expect(ended).toContain(ball2);
   });
+
+  it('applies gravityScale and linearDamping edits at runtime', async () => {
+    const w = await scene(dim);
+    runFrames(w, 1);
+    const box = find(w, 'Box');
+    const rb = w.get(box, RigidBody);
+    const t = w.get(box, TF(dim));
+    if (!rb || !t) throw new Error('no body');
+    Object.assign(rb, { gravityScale: 0, linearDamping: 3 });
+    t.position.y = 10;
+    rb.velocity.x = 4;
+    rb.velocity.y = 0;
+    runFrames(w, 60);
+    expect(y(w, 'Box')).toBeCloseTo(10, 1);
+    expect(rb.velocity.x).toBeLessThan(1);
+  });
+
+  it('takes capsules, an empty layer and game-side rotation', async () => {
+    const w = await scene(dim);
+    const box = find(w, 'Box');
+    Object.assign(w.get(box, Collider) ?? {}, { shape: 'capsule', layer: '' });
+    runFrames(w, 1);
+    const t = w.get(box, Transform2D) ?? w.get(box, Transform3D);
+    if (!t) throw new Error('no transform');
+    if (typeof t.rotation === 'number') t.rotation = 1;
+    else quat.fromEuler(0, 0, 1, t.rotation);
+    runFrames(w, 1);
+    const angle = typeof t.rotation === 'number' ? t.rotation : 2 * Math.asin(t.rotation.z);
+    expect(angle).toBeCloseTo(1, 1);
+    expect(raycast(w, { x: 0, y: 30 }, { x: 0, y: -1 })?.entity).toBe(box);
+  });
+
+  it('filters colliders and queries by layer and mask', async () => {
+    const w = await scene(dim);
+    const box = find(w, 'Box');
+    const c = w.get(box, Collider);
+    if (!c) throw new Error('no collider');
+    c.layer = 'ghost';
+    c.mask = 'ghost';
+    runFrames(w, 1);
+    const from = { x: 0, y: 10 };
+    const down = { x: 0, y: -1 };
+    expect(raycast(w, from, down, 100, { mask: 'ghost' })?.entity).toBe(box);
+    expect(raycast(w, from, down, 100, { mask: 'default' })?.entity).toBe(find(w, 'Ground'));
+    expect(overlap(w, 'box', { x: 40, y: 20 }, { x: 0, y: 0 }, { mask: 'ghost' })).toEqual([box]);
+    runFrames(w, 120);
+    expect(y(w, 'Box')).toBeLessThan(-1); // fell through the ground (default layer)
+    expect(() => raycast(w, from, down, 100, { mask: 'gost' })).toThrow(
+      'raycast: mask "gost" is no Collider\'s layer (known: default, ghost)',
+    );
+    expect(() => overlap(w, 'box', { x: 1, y: 1 }, from, { mask: 'nope' })).toThrow('overlap:');
+    c.mask = 'gohst';
+    expect(() => runFrames(w, 1)).toThrow(`Collider on #${box} Box: mask "gohst"`);
+  });
+
+  it('accepts a mask naming a layer whose Collider spawns in the same frame', async () => {
+    const w = await scene(dim);
+    const a = w.spawn();
+    w.add(a, TF(dim));
+    w.add(a, Collider, { mask: 'late' });
+    const b = w.spawn();
+    w.add(b, TF(dim));
+    w.add(b, Collider, { layer: 'late' });
+    expect(() => runFrames(w, 1)).not.toThrow();
+  });
+
+  it('scales colliders by the Transform scale', async () => {
+    const w = await scene(dim);
+    const t = w.get(find(w, 'Box'), TF(dim));
+    if (!t) throw new Error('no transform');
+    t.scale.x = t.scale.y = t.scale.z = 3;
+    runFrames(w, 180);
+    expect(y(w, 'Box')).toBeCloseTo(1.5, 1);
+    t.scale.x = t.scale.y = t.scale.z = 1;
+    runFrames(w, 120);
+    expect(y(w, 'Box')).toBeCloseTo(0.5, 1);
+  });
+
+  it('lists contacts per entity with the normal facing it', async () => {
+    const w = await scene(dim);
+    const box = find(w, 'Box');
+    const ground = find(w, 'Ground');
+    const seen: Contact[] = [];
+    const back: Contact[] = [];
+    w.addSystem({
+      name: 'Watch',
+      reads: [],
+      writes: [],
+      run: (world) => {
+        seen.push(...contacts(world, box));
+        back.push(...contacts(world, ground));
+      },
+    });
+    runFrames(w, 180);
+    const hit = seen.find((x) => x.started);
+    expect(hit?.other).toBe(ground);
+    expect(hit?.sensor).toBe(false);
+    expect(hit?.normal.y).toBeCloseTo(1);
+    expect(back.find((x) => x.started)?.normal.y).toBeCloseTo(-1);
+    expect(contacts(w, find(w, 'Zone'))).toEqual([]);
+    // A later frame reuses the Contact objects with the new values.
+    w.destroy(box);
+    runFrames(w, 1);
+    expect(contacts(w, ground)).toMatchObject([{ other: box, started: false }]);
+  });
 });
 
 describe('physics errors', () => {
@@ -273,6 +388,24 @@ describe('physics errors', () => {
     w.add(h, Parent, { entity: w.spawn('Owner') });
     w.add(h, Collider);
     expect(() => runFrames(w, 1)).toThrow('#4 Hitbox has a Parent');
+  });
+
+  it('caps layers at 16 and keeps Terrain 3D only', async () => {
+    const w = new World();
+    await addPhysics(w, { dimension: '2d' });
+    for (let i = 0; i < 17; i++) {
+      const e = w.spawn();
+      w.add(e, Transform2D, { position: vec2(i * 2, 0) });
+      w.add(e, Collider, { layer: `l${i}` });
+    }
+    expect(() => runFrames(w, 1)).toThrow('is one too many (16 max');
+    const v = new World();
+    await addPhysics(v, { dimension: '2d' });
+    const ground = v.spawn();
+    v.add(ground, Transform2D);
+    v.add(ground, Transform3D);
+    v.add(ground, Terrain);
+    expect(() => runFrames(v, 1)).toThrow('Terrain is 3D only');
   });
 });
 
@@ -317,5 +450,8 @@ describe('terrain', () => {
     const p = w.get(ball, Transform3D)?.position ?? vec3();
     expect(p.z).toBeLessThan(-0.5); // rolled toward -z
     expect(p.y).toBeCloseTo(terrainAt(w, p.x, p.z) + 0.25, 0);
+    w.remove(ground, Terrain);
+    runFrames(w, 1);
+    expect(raycast(w, vec3(10, 50, 10), vec3(0, -1, 0))).toBeNull();
   });
 });

@@ -1,9 +1,11 @@
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createServer } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sceneMain } from './build';
 import { launch, loadGame, main, pageUrl, serve } from './main';
+import { plugins } from './vite';
 
 const example = (name: string) =>
   resolve(import.meta.dirname, '../../../examples', name, 'main.ts');
@@ -28,6 +30,59 @@ describe('tess run', () => {
     expect(String(err.mock.calls.at(-1)?.[0])).toContain('must `export default');
   });
 
+  it('prints help and exits 0', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await main(['help'])).toBe(0);
+    expect(await main(['run', '--help'])).toBe(0);
+    expect(String(log.mock.calls[1]?.[0])).toContain(
+      '--frames N         fixed 60 Hz steps to run (default 0)',
+    );
+  });
+
+  it('holds input over frame ranges and filters the dump', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const scene = resolve(import.meta.dirname, '../../../examples/platformer/scene.yaml');
+    const args = ['run', scene, '--frames', '60', '--filter', 'Player'];
+    // Out of order on purpose: the hold must continue across frame 30.
+    expect(await main([...args, '--press', 'move.right@30-60', '--press', 'move.right@0-30'])).toBe(
+      0,
+    );
+    const lines = String(log.mock.calls[0]?.[0]).split('\n');
+    expect(lines.slice(0, 2)).toEqual(['frame 60', '@Score{coins:2}']);
+    expect(lines).toHaveLength(3);
+    expect(lines[2]).toContain('Player Transform2D{position:(6,0.5)}');
+    // Overlap: the inner range ending at 20 must not release the outer hold.
+    expect(await main([...args, '--press', 'move.right@0-60', '--press', 'move.right@10-20'])).toBe(
+      0,
+    );
+    expect(String(log.mock.calls[1]?.[0]).split('\n')[2]).toContain(
+      'Player Transform2D{position:(6,0.5)}',
+    );
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await main([...args, '--press', 'jump'])).toBe(1);
+    expect(String(err.mock.calls[0]?.[0])).toContain('expected <action|key>@<from>[-<to>]');
+  });
+
+  it('resolves engine imports for a game outside the workspace', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tess-'));
+    const server = await createServer({
+      configFile: false,
+      logLevel: 'error',
+      root: dir,
+      plugins: plugins(),
+    });
+    try {
+      const id = await server.environments.ssr.pluginContainer.resolveId(
+        '@tessera/compiler/runtime',
+        join(dir, 'game.tess'),
+      );
+      expect(id?.id).toBe(resolve(import.meta.dirname, '../../compiler/src/runtime.ts'));
+    } finally {
+      await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('takes a screenshot at a given frame', { timeout: 60_000 }, async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const out = join(mkdtempSync(join(tmpdir(), 'tess-')), 'shot.png');
@@ -37,6 +92,22 @@ describe('tess run', () => {
     const png = readFileSync(out);
     expect(png.subarray(1, 4).toString()).toBe('PNG');
     expect(png.length).toBeGreaterThan(3000);
+  });
+
+  it('screenshots a scene without scripts', { timeout: 60_000 }, async () => {
+    // Its engine deps used to be found late: Vite re-optimized and reloaded the page mid-run.
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const dir = mkdtempSync(join(tmpdir(), 'tess-'));
+    const scene = join(dir, 'scene.yaml');
+    writeFileSync(
+      scene,
+      'dimension: 3d\nentities:\n  - Transform3D: { position: [0, 0, -5] }\n    Mesh: {}\n',
+    );
+    for (let i = 0; i < 2; i++) {
+      const args = ['run', scene, '--frames', '5', '--screenshot', join(dir, 'shot.png')];
+      expect(await main(args)).toBe(0);
+    }
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 
@@ -165,9 +236,11 @@ describe('reference games in the browser', () => {
         });
       const before = await playerX();
       await page.keyboard.down('ArrowRight');
-      await page.waitForTimeout(700);
+      // Poll while the key is held: passes as soon as the player has walked 1 m.
+      await expect
+        .poll(async () => (await playerX()) - before, { timeout: 10_000 })
+        .toBeGreaterThan(1);
       await page.keyboard.up('ArrowRight');
-      expect((await playerX()) - before).toBeGreaterThan(1);
     } finally {
       await browser.close();
       await server.close();

@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
-import type { Decl, Expr, Stmt, TypeRef } from './ast';
-import { ENGINE, SCALARS, type StructInfo, TS_TYPE, VALUE } from './engine';
-import { type Pos, suggest, TessError } from './lexer';
-import { parse } from './parser';
-import { sourceMap } from './sourcemap';
+import type { Decl, Expr, Stmt, TypeRef } from './ast.ts';
+import { ENGINE, SCALARS, type StructInfo, TS_TYPE, VALUE } from './engine.ts';
+import { type Pos, suggest, TessError } from './lexer.ts';
+import { parse } from './parser.ts';
+import { sourceMap } from './sourcemap.ts';
 
 /** A typed JS expression. Value types (vec2/vec3/quat/color) carry an object `js` and/or `comps`. */
 interface R {
@@ -36,9 +36,8 @@ interface Fn {
 interface Body {
   scopes: Map<string, Var>[];
   temps: number;
-  /** Loop depth since the innermost function or query callback. */
+  /** Loop depth since the innermost function. */
   loops: number;
-  inQuery: boolean;
   ret: string | 'system';
   reads: Set<string>;
   writes: Set<string>;
@@ -62,8 +61,71 @@ const isValue = (ty: string) => ty in VALUE;
 /** Math on a color keeps alpha (component 3) from the (left) color operand. */
 const alpha = (ty: string, i: number) => ty === 'color' && i === 3;
 const isNum = (ty: string) => ty === 'float' || ty === 'int';
+/** Types allowed as conditions and with ! && ||: numbers and Entity are true when non-zero. */
+const truthy = (ty: string) => ty === 'bool' || isNum(ty) || ty === 'Entity';
+/** An operand of && || as a JS boolean (`n && x` must not yield a number). */
+const asBool = (v: R) => (v.ty === 'bool' ? v.js : `(${v.js} !== 0)`);
 const MATH1 = ['abs', 'floor', 'ceil', 'round', 'sqrt', 'sin', 'cos', 'tan'];
 const MATH2 = ['pow', 'atan2', 'min', 'max'];
+/** Built-in function names; user functions cannot reuse them. */
+const BUILTINS = [
+  'abs',
+  'min',
+  'max',
+  'clamp',
+  'lerp',
+  'len',
+  'dist',
+  'dot',
+  'cross',
+  'normalize',
+  'random',
+  'randomInt',
+  'ease',
+  'spawn',
+  'destroy',
+  'alive',
+  'get',
+  'has',
+  'add',
+  'remove',
+  'emit',
+  'down',
+  'pressed',
+  'released',
+  'axis',
+  'mouse',
+  'mouseRay',
+  'raycast',
+  'contacts',
+  'terrainHeight',
+  'terrainNormal',
+  'terrainTrack',
+  'overlap',
+  'play',
+  'stop',
+  'volume',
+  'music',
+  'loadScene',
+  'save',
+  'load',
+  'tr',
+  'log',
+  'euler',
+  'axisAngle',
+  'vec2',
+  'vec3',
+  'quat',
+  'color',
+  ...MATH1,
+  ...MATH2,
+];
+/** Words a Tess name cannot take: JS reserved words and globals the generated code uses. */
+const RESERVED = new Set(
+  'break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await arguments eval Math Object URL console undefined NaN Infinity'.split(
+    ' ',
+  ),
+);
 
 /** Reads a `using` target; paths are relative to the current directory like `file`. */
 export type ReadFile = (file: string) => string;
@@ -88,7 +150,12 @@ class Compiler {
   /** Names brought in by `using`, to the path they come from. */
   private readonly used = new Map<string, string>();
   private readonly scratch: string[] = [];
+  /** Query term arrays, emitted after the declarations they name. */
+  private readonly queries: string[] = [];
   private readonly out: Line[] = [];
+  /** Own functions: who they call and whether they use value scratch (shared between calls). */
+  private readonly graph = new Map<string, { calls: Set<string>; scratch: boolean; at: Pos }>();
+  private calls: Set<string> | null = null;
   /** Compiling defaults/constants: value results must be fresh objects, not shared scratch. */
   private constCtx = false;
 
@@ -101,14 +168,16 @@ class Compiler {
     throw new TessError(this.file, { line: at.line, col: at.col }, msg);
   }
 
+  /** Engine functions import as `$name` so they never collide with user names (Tess has no `$`). */
   private use(module: string, name: string): string {
     let set = this.imports.get(module);
     if (!set) {
       set = new Set();
       this.imports.set(module, set);
     }
-    set.add(name);
-    return name;
+    const alias = module.startsWith('@tessera/') && /^[a-z]\w*$/.test(name);
+    set.add(alias ? `${name} as $${name}` : name);
+    return alias ? `$${name}` : name;
   }
 
   run(src: string): CompileResult {
@@ -116,13 +185,18 @@ class Compiler {
     for (const u of usings(decls)) this.using(u);
     this.declare(decls);
     for (const d of decls) this.decl(d);
+    this.noRecursiveScratch();
     const head: string[] = [];
     for (const [module, names] of this.imports)
       head.push(`import { ${[...names].sort().join(', ')} } from '${module}';`);
     // Re-export so a scene only lists its entry script: used components and systems register too.
     for (const u of usings(decls)) head.push(`export * from '${u.path}';`);
     head.push(`const $file = ${JSON.stringify(this.file)};`, 'let $l = 0;', ...this.scratch);
-    const lines: Line[] = [...head.map((text) => ({ text, pos: null })), ...this.out];
+    const lines: Line[] = [
+      ...head.map((text) => ({ text, pos: null })),
+      ...this.out,
+      ...this.queries.map((text) => ({ text, pos: null })),
+    ];
     const code = `${lines.map((l) => l.text).join('\n')}\n`;
     return {
       code,
@@ -132,6 +206,25 @@ class Compiler {
         lines.map((l) => l.pos),
       ),
     };
+  }
+
+  /** Value locals live in module scratch, so a recursive call would overwrite its caller's. */
+  private noRecursiveScratch(): void {
+    for (const [name, f] of this.graph) {
+      if (!f.scratch) continue;
+      const seen = new Set<string>();
+      const todo = [...f.calls];
+      for (let n = todo.pop(); n !== undefined; n = todo.pop()) {
+        if (n === name)
+          this.fail(
+            `recursive function "${name}" cannot use vec2/vec3/quat/color values (they share storage between calls): use floats`,
+            f.at,
+          );
+        if (seen.has(n)) continue;
+        seen.add(n);
+        todo.push(...(this.graph.get(n)?.calls ?? []));
+      }
+    }
   }
 
   private parseFile(file: string, at: Pos): Decl[] {
@@ -201,6 +294,9 @@ class Compiler {
       if (this.structs.has(d.name) || this.fns.has(d.name) || ENGINE[d.name]) {
         this.fail(`"${d.name}" is already defined`, d);
       }
+      this.checkName(d.name, d);
+      if (d.kind === 'function' && BUILTINS.includes(d.name))
+        this.fail(`"${d.name}" is a built-in function: rename it`, d);
       if (d.kind === 'component' || d.kind === 'resource' || d.kind === 'event') {
         const fields = new Map<string, string>();
         for (const f of d.fields) {
@@ -265,7 +361,6 @@ class Compiler {
       scopes: [new Map()],
       temps: 0,
       loops: 0,
-      inQuery: false,
       ret,
       reads: new Set(),
       writes: new Set(),
@@ -424,17 +519,25 @@ class Compiler {
       params.push(`${p.name}: ${this.tsType(ty)}`);
     }
     if (isValue(d.ret.name)) params.push(`$out: ${this.tsType(d.ret.name)}`);
+    const scratch = this.scratch.length;
+    this.calls = new Set();
+    b.indent = 2;
     for (const s of d.body) this.stmt(s, b);
+    this.graph.set(d.name, { calls: this.calls, scratch: this.scratch.length > scratch, at: d });
+    this.calls = null;
     const temps =
       b.temps > 0
-        ? [`  let ${Array.from({ length: b.temps }, (_, i) => `$h${i + 1}`).join(', ')};`]
+        ? [`    let ${Array.from({ length: b.temps }, (_, i) => `$h${i + 1}`).join(', ')};`]
         : [];
     this.out.push({
       text: `export function ${d.name}(${params.join(', ')}): ${this.tsType(d.ret.name)} {`,
       pos: d,
     });
+    // Tags errors with this file's line; a caller in another file keeps the innermost location.
+    this.out.push({ text: '  try {', pos: d });
     for (const t of temps) this.out.push({ text: t, pos: d });
     this.out.push(...b.lines);
+    this.out.push({ text: '  } catch ($err) { throw $at($err, $file, $l); }', pos: d });
     this.out.push({ text: '}', pos: null });
   }
 
@@ -447,7 +550,18 @@ class Compiler {
   private declareVar(b: Body, v: Var, at: Pos): void {
     const scope = b.scopes[b.scopes.length - 1] as Map<string, Var>;
     if (scope.has(v.name)) this.fail(`"${v.name}" is already declared in this scope`, at);
+    this.checkName(v.name, at);
+    const kind = this.fns.has(v.name)
+      ? 'function'
+      : this.structs.has(v.name) || ENGINE[v.name]
+        ? 'type'
+        : '';
+    if (kind) this.fail(`"${v.name}" is a ${kind}: rename the variable`, at);
     scope.set(v.name, v);
+  }
+
+  private checkName(name: string, at: Pos): void {
+    if (RESERVED.has(name)) this.fail(`"${name}" is reserved in JavaScript: rename it`, at);
   }
 
   private block(stmts: Stmt[], b: Body): void {
@@ -466,8 +580,7 @@ class Compiler {
 
   private cond(e: Expr, b: Body): string {
     const c = this.expr(e, b);
-    if (c.ty !== 'bool' && !isNum(c.ty) && c.ty !== 'Entity')
-      this.fail(`condition must be bool, got ${c.ty}`, e);
+    if (!truthy(c.ty)) this.fail(`condition must be bool, got ${c.ty}`, e);
     return c.js;
   }
 
@@ -523,12 +636,7 @@ class Compiler {
         return this.list(s, b);
       case 'break':
       case 'continue':
-        if (b.loops === 0) {
-          if (b.inQuery && s.kind === 'continue') return this.emit(b, 'return;', s);
-          if (b.inQuery)
-            this.fail('`break` cannot leave a query loop: use a bool flag and `continue`', s);
-          this.fail(`\`${s.kind}\` outside of a loop`, s);
-        }
+        if (b.loops === 0) this.fail(`\`${s.kind}\` outside of a loop`, s);
         this.emit(b, `${s.kind};`, s);
         return;
       case 'return':
@@ -581,11 +689,6 @@ class Compiler {
   }
 
   private returnStmt(s: Extract<Stmt, { kind: 'return' }>, b: Body): void {
-    if (b.inQuery)
-      this.fail(
-        '`return` inside a query loop only leaves the loop body: use `continue` or a flag',
-        s,
-      );
     if (b.ret === 'system' || b.ret === 'void') {
       if (s.value) this.fail('this function returns nothing (void)', s.value);
       return this.emit(b, 'return;', s);
@@ -600,33 +703,32 @@ class Compiler {
     this.emit(b, `return ${js};`, s);
   }
 
+  /**
+   * `for (Entity o, Enemy en : query)`: a plain indexed loop over `World.query` (no closure, so
+   * `break`, `continue` and `return` work), locked so removals during the loop are safe.
+   */
   private query(s: Extract<Stmt, { kind: 'query' }>, b: Body): void {
-    const inner: Body = {
-      ...b,
-      scopes: [...b.scopes, new Map()],
-      loops: 0,
-      inQuery: true,
-      indent: b.indent + 1,
-      lines: [],
-    };
+    const n = b.temps + 1;
+    b.temps++;
+    b.scopes.push(new Map());
     const terms: string[] = [];
-    const params: string[] = [];
-    let entity = '$q';
+    const vars: string[] = [];
+    let entity = `$e${n}`;
     for (const v of s.vars) {
       const ty = v.type.name;
       if (ty === 'Entity') {
         entity = v.name;
-        this.declareVar(inner, { name: v.name, ty, js: v.name, writable: false, hint: '' }, v);
+        this.declareVar(b, { name: v.name, ty, js: v.name, writable: false, hint: '' }, v);
         continue;
       }
       const info = this.struct(ty) ?? this.unknownType(ty, v.type);
       if (info.kind !== 'component')
         this.fail(`query variables must be Entity or components (got ${ty})`, v);
       terms.push(v.type.ref ? `${this.use('@tessera/core', 'mut')}(${ty})` : ty);
-      params.push(v.name);
+      vars.push(v.name);
       (v.type.ref ? b.writes : b.reads).add(ty);
       this.declareVar(
-        inner,
+        b,
         {
           name: v.name,
           ty,
@@ -638,11 +740,38 @@ class Compiler {
       );
     }
     if (terms.length === 0) this.fail('a query needs at least one component', s);
-    for (const st of s.body) this.stmt(st, inner);
-    b.temps = inner.temps;
-    this.emit(b, `$w.each([${terms.join(', ')}], (${[entity, ...params].join(', ')}) => {`, s);
-    b.lines.push(...inner.lines);
-    b.lines.push({ text: `${'  '.repeat(b.indent)}});`, pos: null });
+    // Module-level terms array: World.query caches its state on it.
+    const q = `$Q${this.queries.length + 1}`;
+    this.queries.push(`const ${q} = [${terms.join(', ')}];`);
+    const pad = (d: number) => '  '.repeat(b.indent + d);
+    this.emit(b, '$w.lock();', s);
+    b.lines.push({ text: `${pad(0)}try {`, pos: null });
+    b.indent++;
+    const [i, h, a, c] = ['$i', '$q', '$a', '$c'].map((x) => x + n) as [
+      string,
+      string,
+      string,
+      string,
+    ];
+    this.emit(
+      b,
+      `for (let ${i} = 0, ${h} = $w.query(${q}), ${a} = ${h}.ents, ${c} = ${h}.count; ${i} < ${c}; ${i}++) {`,
+      s,
+    );
+    b.lines.push({ text: `${pad(1)}const ${entity} = ${a}[${i}];`, pos: s });
+    vars.forEach((v, k) => {
+      b.lines.push({ text: `${pad(1)}const ${v} = ${h}.stores[${k}].get(${entity});`, pos: s });
+      b.lines.push({ text: `${pad(1)}if (${v} === undefined) continue;`, pos: s });
+    });
+    b.loops++;
+    b.indent++;
+    for (const st of s.body) this.stmt(st, b);
+    b.indent--;
+    b.loops--;
+    b.lines.push({ text: `${pad(0)}}`, pos: null });
+    b.indent--;
+    b.lines.push({ text: `${pad(0)}} finally { $w.unlock(); }`, pos: null });
+    b.scopes.pop();
   }
 
   private events(s: Extract<Stmt, { kind: 'events' }>, b: Body): void {
@@ -677,31 +806,46 @@ class Compiler {
     b.scopes.pop();
   }
 
-  /** `for (Entity o : overlap(shape, size, position))`. */
+  /** `for (Entity o : overlap(shape, size, position, mask))`, `for (Contact c : contacts(e))`. */
   private list(s: Extract<Stmt, { kind: 'list' }>, b: Body): void {
     const src = s.source;
-    if (src.kind !== 'call' || src.name !== 'overlap')
-      this.fail('range-for works on `query`, `events<Event>()` or `overlap(...)`', src);
-    if (s.var.type.name !== 'Entity' || s.var.type.ref)
-      this.fail(`loop variable must be "Entity ${s.var.name}"`, s.var);
-    this.needsWorld(src, b, 'overlap');
-    const [shape, size, pos] = this.args(src, b, ['string', 'any', 'any']) as [R, R, R];
-    this.vectorArg(size, src);
-    this.vectorArg(pos, src);
+    if (src.kind !== 'call' || (src.name !== 'overlap' && src.name !== 'contacts'))
+      this.fail(
+        'range-for works on `query`, `events<Event>()`, `overlap(...)` or `contacts(e)`',
+        src,
+      );
+    this.needsWorld(src, b, src.name);
+    let ty = 'Entity';
+    let call: string;
+    if (src.name === 'contacts') {
+      const [e] = this.args(src, b, ['Entity']) as [R];
+      this.struct('Contact');
+      ty = 'Contact';
+      call = `${this.use('@tessera/physics', 'contacts')}($w, ${e.js})`;
+    } else {
+      const [shape, size, pos, mask] = this.args(src, b, ['string', 'any', 'any', 'string'], 3) as [
+        R,
+        R,
+        R,
+        R | undefined,
+      ];
+      this.vectorArg(size, src);
+      this.vectorArg(pos, src);
+      const opts = mask ? `, { mask: ${mask.js} }` : '';
+      call = `${this.use('@tessera/physics', 'overlap')}($w, ${shape.js}, ${this.obj(size)}, ${this.obj(pos)}${opts})`;
+    }
+    if (s.var.type.name !== ty || s.var.type.ref)
+      this.fail(`loop variable must be "${ty} ${s.var.name}"`, s.var);
     const n = b.temps + 1;
     b.temps++;
     b.scopes.push(new Map());
     this.declareVar(
       b,
-      { name: s.var.name, ty: 'Entity', js: s.var.name, writable: false, hint: '' },
+      { name: s.var.name, ty, js: s.var.name, writable: false, hint: `${src.name}() is read-only` },
       s.var,
     );
     b.loops++;
-    this.emit(
-      b,
-      `$h${n} = ${this.use('@tessera/physics', 'overlap')}($w, ${shape.js}, ${this.obj(size)}, ${this.obj(pos)});`,
-      s,
-    );
+    this.emit(b, `$h${n} = ${call};`, s);
     this.emit(b, `for (let $i${n} = 0; $i${n} < $h${n}.length; $i${n}++) {`, s);
     b.indent++;
     b.lines.push({ text: `${'  '.repeat(b.indent)}const ${s.var.name} = $h${n}[$i${n}];`, pos: s });
@@ -732,7 +876,11 @@ class Compiler {
     if (e.op === '=') {
       this.expectType(v, t.ty, e.value);
       comps = this.comps(v, b);
-    } else if (e.op === '+=' || e.op === '-=') {
+    } else if (
+      e.op === '+=' ||
+      e.op === '-=' ||
+      ((e.op === '*=' || e.op === '/=') && v.ty === t.ty && t.ty !== 'quat')
+    ) {
       this.expectType(v, t.ty, e.value);
       const op = e.op[0];
       comps = this.comps(v, b).map((c, i) =>
@@ -838,9 +986,9 @@ class Compiler {
     if (v.ty === 'none' && ty === 'Entity') return v.js;
     const fix =
       ty === 'vec3' && v.ty === 'vec2'
-        ? ': write vec3(v.x, v.y, 0)'
+        ? ': write vec3(v, 0)'
         : ty === 'vec2' && v.ty === 'vec3'
-          ? ': write vec2(v.x, v.y)'
+          ? ': write vec2(v)'
           : '';
     return this.fail(`expected ${ty}, got ${v.ty}${fix}`, at);
   }
@@ -883,7 +1031,7 @@ class Compiler {
       case 'unary': {
         const v = this.expr(e.expr, b);
         if (e.op === '!') {
-          if (v.ty !== 'bool') this.fail(`! needs a bool, got ${v.ty}`, e);
+          if (!truthy(v.ty)) this.fail(`! needs a bool, got ${v.ty}`, e);
           return { ty: 'bool', js: `!${v.js}` };
         }
         if (isValue(v.ty) && e.op === '-')
@@ -986,9 +1134,9 @@ class Compiler {
     const r = this.expr(e.right, b);
     const op = e.op;
     if (op === '&&' || op === '||') {
-      if (l.ty !== 'bool' || r.ty !== 'bool')
+      if (!truthy(l.ty) || !truthy(r.ty))
         this.fail(`${op} needs bools, got ${l.ty} and ${r.ty}`, e);
-      return { ty: 'bool', js: `(${l.js} ${op} ${r.js})` };
+      return { ty: 'bool', js: `(${asBool(l)} ${op} ${asBool(r)})` };
     }
     if (op === '==' || op === '!=') {
       if (isValue(l.ty) || isValue(r.ty))
@@ -1022,14 +1170,16 @@ class Compiler {
         js: `${this.use('@tessera/core', 'quat')}.${fn}(${this.obj(l)}, ${this.obj(r)}, ${this.scratchOf(r.ty)})`,
       };
     }
-    if (isValue(l.ty) && l.ty === r.ty && (op === '+' || op === '-')) {
+    // Component-wise; quat * quat is a rotation (above).
+    const mul = op === '*' || op === '/';
+    if (isValue(l.ty) && l.ty === r.ty && (op === '+' || op === '-' || (mul && l.ty !== 'quat'))) {
       const rc = this.comps(r, b);
       return this.valueR(
         l.ty,
         this.comps(l, b).map((c, i) => (alpha(l.ty, i) ? c : `(${c} ${op} ${rc[i]})`)),
       );
     }
-    if (isValue(l.ty) && isNum(r.ty) && (op === '*' || op === '/')) {
+    if (isValue(l.ty) && isNum(r.ty) && mul) {
       const lc = this.comps(l, b);
       const s = this.repeatable(r.js, b);
       return this.valueR(
@@ -1147,6 +1297,20 @@ class Compiler {
       case 'vec2':
       case 'vec3':
       case 'quat': {
+        // vec3(v2, z) and vec2(v3) convert between vector sizes.
+        const [v, z] = e.args;
+        if (v && e.args.length === (n === 'vec3' ? 2 : n === 'vec2' ? 1 : 0)) {
+          const from = this.expr(v, b);
+          if (from.ty !== (n === 'vec3' ? 'vec2' : 'vec3'))
+            this.fail(
+              `${n}() takes ${n === 'vec3' ? '3 numbers or (vec2, z)' : '2 numbers or a vec3'}`,
+              e,
+            );
+          const c = this.comps(from, b).slice(0, 2);
+          const zr = z && this.expr(z, b);
+          if (zr && !isNum(zr.ty)) this.fail(`vec3() argument 2 must be a number, got ${zr.ty}`, z);
+          return this.valueR(n, zr ? [...c, zr.js] : c);
+        }
         const types = Array((VALUE[n] as string[]).length).fill('num');
         return this.valueR(
           n,
@@ -1288,6 +1452,8 @@ class Compiler {
         return this.fail('events<T>() is only for range-for: for (Hit h : events<Hit>())', e);
       case 'overlap':
         return this.fail('overlap() is only for range-for: for (Entity o : overlap(...))', e);
+      case 'contacts':
+        return this.fail('contacts() is only for range-for: for (Contact c : contacts(e))', e);
       case 'down':
       case 'pressed':
       case 'released': {
@@ -1336,15 +1502,15 @@ class Compiler {
         return { ty: 'Ray', js: `${this.use('@tessera/render', 'mouseRay')}($w)` };
       case 'raycast': {
         this.needsWorld(e, b, n);
-        const [o, d, max, ex] = this.args(e, b, ['any', 'any', 'num', 'Entity'], 3) as [
-          R,
-          R,
-          R,
-          R | undefined,
-        ];
+        const [o, d, max, ex, mask] = this.args(
+          e,
+          b,
+          ['any', 'any', 'num', 'Entity', 'string'],
+          3,
+        ) as [R, R, R, R | undefined, R | undefined];
         this.vectorArg(o, e);
         this.expectType(d, o.ty, e.args[1] as Expr);
-        const opts = ex ? `{ exclude: ${ex.js} }` : '{}';
+        const opts = `{ ${ex ? `exclude: ${ex.js}, ` : ''}${mask ? `mask: ${mask.js}` : ''} }`;
         const ty = o.ty === 'vec2' ? 'RayHit2D' : 'RayHit';
         this.struct(ty);
         const m = this.repeatable(max.js, b);
@@ -1431,9 +1597,7 @@ class Compiler {
             this.fail(`tr() fills {0}, {1}... with numbers, strings or bools, got ${v.ty}`, a);
           return v.js;
         });
-        // ponytail: aliased because games name variables `tr` (other built-ins import unaliased).
-        this.use('@tessera/core', 'tr as $tr');
-        return { ty: 'string', js: `$tr($w, ${[t.js, ...args].join(', ')})` };
+        return { ty: 'string', js: `${core('tr')}($w, ${[t.js, ...args].join(', ')})` };
       }
       case 'log':
         return {
@@ -1448,63 +1612,13 @@ class Compiler {
     }
     const fn = this.fns.get(n);
     if (!fn) {
-      const builtins = [
-        'abs',
-        'min',
-        'max',
-        'clamp',
-        'lerp',
-        'len',
-        'dist',
-        'dot',
-        'cross',
-        'normalize',
-        'random',
-        'randomInt',
-        'ease',
-        'spawn',
-        'destroy',
-        'alive',
-        'get',
-        'has',
-        'add',
-        'remove',
-        'emit',
-        'down',
-        'pressed',
-        'released',
-        'axis',
-        'mouse',
-        'mouseRay',
-        'raycast',
-        'terrainHeight',
-        'terrainNormal',
-        'terrainTrack',
-        'overlap',
-        'play',
-        'stop',
-        'volume',
-        'music',
-        'loadScene',
-        'save',
-        'load',
-        'tr',
-        'log',
-        'euler',
-        'axisAngle',
-        'vec2',
-        'vec3',
-        'quat',
-        'color',
-        ...MATH1,
-        ...MATH2,
-      ];
       return this.fail(
-        `unknown function "${n}"${suggest(n, [...this.fns.keys(), ...builtins])}`,
+        `unknown function "${n}"${suggest(n, [...this.fns.keys(), ...BUILTINS])}`,
         e,
       );
     }
     this.needsWorld(e, b, n);
+    this.calls?.add(n);
     const args = this.args(
       e,
       b,
@@ -1534,7 +1648,8 @@ class Compiler {
   private spawn(e: Extract<Expr, { kind: 'call' }>, b: Body): R {
     this.needsWorld(e, b, 'spawn');
     const [prefab, ...lits] = e.args;
-    if (prefab?.kind !== 'str') this.fail('spawn needs a prefab name: spawn("Coin", ...)', e);
+    const name = prefab && this.expr(prefab, b);
+    if (name?.ty !== 'string') return this.fail('spawn needs a prefab name: spawn("Coin", ...)', e);
     const parts = lits.map((lit) => {
       if (lit.kind !== 'struct')
         this.fail('spawn overrides are component literals: Transform2D { position = p }', lit);
@@ -1545,7 +1660,7 @@ class Compiler {
     });
     return {
       ty: 'Entity',
-      js: `${this.use('@tessera/scene', 'spawnPrefab')}($w, ${prefab.value}, { ${parts.join(', ')} })`,
+      js: `${this.use('@tessera/scene', 'spawnPrefab')}($w, ${name.js}, { ${parts.join(', ')} })`,
     };
   }
 

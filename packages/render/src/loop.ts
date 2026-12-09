@@ -1,11 +1,11 @@
 import { type Game, World } from '@tessera/core';
-import { press, release } from '@tessera/input';
+import { point, press, release, setCanvas } from '@tessera/input';
 import { Renderer } from './renderer';
 
 export interface StartOptions {
   canvas: HTMLCanvasElement;
   seed?: number;
-  /** Simulate exactly this many steps, render once, and stop (screenshots, tests). */
+  /** Simulate exactly this many steps, then stay paused (screenshots, tests, tess mcp). */
   frames?: number;
 }
 
@@ -22,6 +22,8 @@ export interface Running {
   /** Holds / lets go of an action or button in this game's input (tess mcp, devtools). */
   press(name: string): void;
   release(name: string): void;
+  /** Moves the pointer, in normalized device coordinates (see `point`). */
+  point(x: number, y: number): void;
 }
 
 const MAX_STEPS_PER_FRAME = 5;
@@ -32,6 +34,7 @@ export async function start(game: Game, options: StartOptions): Promise<Running>
   await game.setup(world);
   const renderer = new Renderer(world, options.canvas, game.dimension);
   let raf = 0;
+  let stopped = false;
   const running: Running = {
     world,
     renderer,
@@ -44,18 +47,20 @@ export async function start(game: Game, options: StartOptions): Promise<Running>
       }
       renderer.render();
     },
-    stop: () => cancelAnimationFrame(raf),
+    stop: () => {
+      stopped = true;
+      cancelAnimationFrame(raf);
+      renderer.dispose();
+    },
     // ponytail: same module instance as the game's, so the same Input resource token.
     press: (name) => press(world, name),
     release: (name) => release(world, name),
+    point: (x, y) => point(world, x, y),
   };
-
-  if (options.frames !== undefined) {
-    for (let i = 0; i < options.frames; i++) world.step();
-    renderer.render();
-    running.ready = renderer.ready().then(() => renderer.render());
-    return running;
-  }
+  // Touch drags drive the game, not page scroll or zoom.
+  options.canvas.style.touchAction = 'none';
+  setCanvas(world, options.canvas);
+  for (let i = 0; i < (options.frames ?? 0); i++) world.step();
 
   let last = performance.now();
   let acc = 0;
@@ -78,11 +83,14 @@ export async function start(game: Game, options: StartOptions): Promise<Running>
     }
     // Drop backlog after a stall instead of spiralling.
     if (steps === MAX_STEPS_PER_FRAME) acc = 0;
-    renderer.render(acc / world.dt);
+    // Paused: `step` already moved past the last capture, so draw the current state.
+    renderer.render(running.paused ? 1 : acc / world.dt);
     raf = requestAnimationFrame(tick);
   };
   raf = requestAnimationFrame(tick);
   renderer.render();
-  running.ready = renderer.ready();
+  running.ready = renderer.ready().then(() => {
+    if (!stopped) renderer.render();
+  });
   return running;
 }

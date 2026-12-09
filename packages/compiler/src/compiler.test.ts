@@ -12,7 +12,7 @@ import {
   vec3,
   World,
 } from '@tessera/core';
-import { addPhysics, Collider } from '@tessera/physics';
+import { addPhysics, Collider, RigidBody } from '@tessera/physics';
 import { afterAll, describe, expect, it } from 'vitest';
 import { ENGINE } from './engine';
 import { compile } from './index';
@@ -91,20 +91,35 @@ describe('type errors', () => {
       'component H { float v; }\nvoid f() { loadScene("a.yaml", H); }',
       'loadScene keeps resources by name: loadScene("level2.yaml", Score)',
     ],
-    [
-      'component H { float v; }\nsystem S(H h) { for (H o : query) { break; } }',
-      '`break` cannot leave a query loop',
-    ],
-    [
-      'component H { float v; }\nsystem S(H h) { for (H o : query) { return; } }',
-      '`return` inside a query loop',
-    ],
     ['float f() { return; }', 'return a float'],
     ['void f() { return 1; }', 'returns nothing'],
     ['system S(Entity e) {}', '`Entity` needs at least one component parameter'],
     ['event Hit { Entity t; }\nsystem S(Hit h) {}', 'must be Entity, a component or a resource'],
     ['void f() { vec2 a = vec2(1, 2) == vec2(1, 2); }', 'compare vec2 fields instead'],
     ['void f() { spawn(1); }', 'spawn needs a prefab name'],
+    ['void f() { string k = "A"; spawn(k); }', 'compiled'],
+    ['void f() { int in = 3; }', '"in" is reserved in JavaScript: rename it'],
+    ['void f(float Math) {}', '"Math" is reserved in JavaScript'],
+    ['float lerp(float a) { return a; }', '"lerp" is a built-in function: rename it'],
+    ['void overlap() {}', '"overlap" is a built-in function'],
+    [
+      'float g() { return 1; }\nvoid f() { float g = g(); }',
+      '"g" is a function: rename the variable',
+    ],
+    ['void f() { float Transform2D = 1; }', '"Transform2D" is a type: rename the variable'],
+    [
+      'vec2 walk(vec2 p, int n) { vec2 q = p + vec2(1, 0); if (n == 0) return q; return q + walk(q, n - 1); }',
+      'recursive function "walk" cannot use vec2/vec3/quat/color values',
+    ],
+    [
+      'vec2 a(int n) { return b(n); }\nvec2 b(int n) { return a(n - 1); }',
+      'recursive function "a"',
+    ],
+    ['float f(vec2 p, int n) { if (n == 0) return p.x; return f(p, n - 1); }', 'compiled'],
+    ['void f(Entity e, int n) { bool b = !e || n && true; }', 'compiled'],
+    ['void f() { vec3 v = vec3(1, 2); }', 'vec3() takes 3 numbers or (vec2, z)'],
+    ['void f() { vec3 v = vec3(vec2(1, 2), vec2(1, 2)); }', 'vec3() argument 2 must be a number'],
+    ['void f() { quat q = euler(0, 0, 0); q *= q; }', 'quat *= quat is not supported'],
     ['void f() { spawn("A", 3); }', 'spawn overrides are component literals'],
     ['void f() { emit(3); }', 'emit takes one event literal'],
     ['void f() { auto x; }', '`auto` needs an initializer'],
@@ -126,7 +141,7 @@ describe('type errors', () => {
     ['component C { float v = dt; }', 'dt is not available in defaults'],
     [
       'system S(RigidBody& b) { b.velocity = axis("move"); }',
-      'expected vec3, got vec2: write vec3(v.x, v.y, 0)',
+      'expected vec3, got vec2: write vec3(v, 0)',
     ],
     ['void f() { float constructor = 1; float valueOf = constructor; }', 'compiled'],
     [
@@ -270,6 +285,30 @@ system Move(Transform2D& t, Vel vel, Stats& s) {
     expect(w.resourceList().map(([t, v]) => [t.name, v])).toEqual([['Stats', { len: 5, n: 1 }]]);
   });
 
+  it('compiles range-for queries to plain loops: nesting, break, return, destroy', async () => {
+    const src = `
+component H { int v; }
+resource Out { int pairs; int found; int left; }
+int firstAbove(int min) {
+    for (H h : query) { if (h.v > min) return h.v; }
+    return -1;
+}
+system S(Out& o) {
+    for (H a : query) for (H b : query) o.pairs++;
+    for (Entity e, H h : query) { if (h.v == 2) break; destroy(e); }
+    o.found = firstAbove(2);
+    for (H h : query) o.left++;
+}
+`;
+    const m = await load(src);
+    const w = new World();
+    for (const v of [1, 2, 3, 4]) w.add(w.spawn(), comp(m, 'H'), { v });
+    w.addSystem(sys(m, 'S'));
+    w.step();
+    expect(w.resourceList()[0]?.[1]).toEqual({ pairs: 16, found: 3, left: 3 });
+    expect(compile(src, 'q.tess').code).not.toContain('$w.each(');
+  });
+
   it('handles quaternions, colors, functions, consts and queries', async () => {
     const m = await load(`
 const vec3 UP = vec3(0, 1, 0);
@@ -357,6 +396,42 @@ system Look(Probe& p) {
     expect(p.near).toBe(9);
   });
 
+  it('reads collision normals and collider layers', () => {
+    const src = `system S(Entity e, Collider& c) {
+    c.layer = "player"; c.mask = "default enemy";
+    for (Collision h : events<Collision>()) if (h.normal.y > 0.5) c.mask = "";
+}`;
+    expect(err(src)).toBe('compiled');
+  });
+
+  it('lists contacts and filters queries by layer', async () => {
+    const m = await load(`
+resource Seen { Entity other; float ny; int ghosts; }
+system Watch(Seen& s) {
+    for (Entity e, Collider k : query) for (Contact c : contacts(e)) if (c.started && c.normal.y > 0.5) { s.other = c.other; s.ny = c.normal.y; }
+    if (raycast(vec2(0, 5), vec2(0, -1), 20, none, "ghost").entity == none) s.ghosts = -1;
+    for (Entity o : overlap("box", vec2(9, 9), vec2(0, 0), "ghost")) s.ghosts += 10;
+}
+`);
+    const w = new World();
+    const ground = w.spawn();
+    w.add(ground, Transform2D);
+    w.add(ground, Collider, { size: vec3(4, 1, 1) });
+    const box = w.spawn();
+    w.add(box, Transform2D, { position: vec2(0, 1.5) });
+    w.add(box, RigidBody);
+    w.add(box, Collider);
+    const ghost = w.spawn(); // declares the layer, out of the queries' reach
+    w.add(ghost, Transform2D, { position: vec2(100, 100) });
+    w.add(ghost, Collider, { layer: 'ghost' });
+    await addPhysics(w, { dimension: '2d' });
+    w.addSystem(sys(m, 'Watch'));
+    for (let i = 0; i < 60; i++) w.step();
+    const s = w.resourceList().find(([t]) => t.name === 'Seen')?.[1] as Record<string, unknown>;
+    expect(s).toMatchObject({ other: ground, ghosts: -1 });
+    expect(s.ny).toBeCloseTo(1);
+  });
+
   it('prints vectors in strings and rejects whole components', async () => {
     const m = await load(`
 resource Out { string s; }
@@ -413,7 +488,7 @@ system S(Entity e, Transform2D t) {
 
   it('types every field of the engine components', async () => {
     // Arrays have no Tess type.
-    const untyped = ['Tilemap.tiles', 'SpriteAnimation.frames'];
+    const untyped = ['Tilemap.tiles', 'SpriteAnimation.frames', 'SpriteAnimation.clips'];
     for (const [name, info] of Object.entries(ENGINE)) {
       if (info.kind !== 'component' && info.kind !== 'resource') continue;
       const mod = (await import(/* @vite-ignore */ info.module as string)) as Record<
@@ -453,6 +528,48 @@ system Crash(Entity e, Coin c) {
       /t\d+\.tess:11: get<Transform3D>\(e\): entity #1 Gold has no Transform3D; check has<Transform3D>\(e\) first/,
     );
     expect(Transform3D.name).toBe('Transform3D');
+  });
+});
+
+describe('names, casts and value conveniences', () => {
+  it('runs user names that match engine imports, and && || on numbers give bools', async () => {
+    const m = await load(`
+resource R { float e; bool b; }
+component C { float v; }
+float mut(float x) { return x * 2; }
+system S(C& c, R& r) {
+    float ease = ease("linear", 0.5);
+    int n = 2;
+    r.e = mut(ease);
+    r.b = n && true;
+}
+`);
+    const w = new World();
+    w.add(w.spawn(), comp(m, 'C'));
+    w.addSystem(sys(m, 'S'));
+    w.step();
+    expect(w.resourceList()[0]?.[1]).toEqual({ e: 1, b: true });
+  });
+
+  it('converts vector sizes and multiplies vectors component-wise', async () => {
+    const m = await load(`
+resource R { vec3 a; vec2 b; vec2 c; }
+system S(R& r) {
+    vec2 v = vec2(1, 2);
+    r.a = vec3(v, 3);
+    r.b = vec2(r.a) * vec2(2, -1);
+    r.c = vec2(6, 6);
+    r.c /= vec2(2, 3);
+}
+`);
+    const w = new World();
+    w.addSystem(sys(m, 'S'));
+    w.step();
+    expect(w.resourceList()[0]?.[1]).toEqual({
+      a: { x: 1, y: 2, z: 3 },
+      b: { x: 2, y: -2 },
+      c: { x: 3, y: 2 },
+    });
   });
 });
 
@@ -512,5 +629,21 @@ system Apply(Hp& h) { for (Hit x : events<Hit>()) h.v = hurt(h.v, x.dmg); }
     w.step();
     w.step();
     expect(w.components(1).find(([t]) => t.name === 'Hp')?.[1]).toEqual({ v: 4 });
+  });
+
+  it("reports a runtime error inside a used file's function at that file's line", async () => {
+    writeFileSync(
+      join(dir, 'lib2.tess'),
+      'float px(Entity e) {\n    return get<Transform2D>(e).position.x;\n}\n',
+    );
+    const m = await load(`
+using "./lib2.tess";
+component C { float v; }
+system S(Entity e, C& c) { c.v = px(e); }
+`);
+    const w = new World();
+    w.add(w.spawn(), comp(m, 'C'));
+    w.addSystem(sys(m, 'S'));
+    expect(() => w.step()).toThrow(/lib2\.tess:2: get<Transform2D>/);
   });
 });
