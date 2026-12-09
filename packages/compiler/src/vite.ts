@@ -1,6 +1,6 @@
 import { relative } from 'node:path';
 import { type Plugin, transformWithOxc } from 'vite';
-import { compile } from './compile';
+import { compile } from './compile.ts';
 
 /** Compiles `.tess` modules to TypeScript, then to JS with a source map back to the .tess file. */
 export function tess(): Plugin {

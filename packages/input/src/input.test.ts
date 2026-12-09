@@ -1,6 +1,18 @@
 import { World } from '@tessera/core';
-import { describe, expect, it } from 'vitest';
-import { addInput, axis, isDown, pointer, press, release, wasPressed, wasReleased } from './index';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  addInput,
+  aspect,
+  axis,
+  isDown,
+  point,
+  pointer,
+  press,
+  release,
+  setCanvas,
+  wasPressed,
+  wasReleased,
+} from './index';
 
 const setup = () => {
   const w = new World();
@@ -80,5 +92,50 @@ describe('input', () => {
     release(w, 'move.down');
     w.step();
     expect(axis(w, 'move')).toEqual({ x: -1, y: 0 });
+  });
+
+  it('counts a tap shorter than a step once', () => {
+    const w = setup();
+    press(w, 'jump');
+    release(w, 'jump');
+    w.step();
+    expect(wasPressed(w, 'jump')).toBe(true);
+    w.step();
+    expect([isDown(w, 'jump'), wasReleased(w, 'jump')]).toEqual([false, true]);
+  });
+
+  it('moves the pointer', () => {
+    const w = setup();
+    point(w, 0.5, -1);
+    expect(pointer(w)).toEqual({ x: 0.5, y: -1 });
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('measures the pointer on the canvas, not the window', () => {
+    const on: Record<string, (e: { clientX: number; clientY: number }) => void> = {};
+    vi.stubGlobal('window', {
+      innerWidth: 1000,
+      innerHeight: 500,
+      addEventListener: (t: string, f: (typeof on)[string]) => {
+        on[t] = f;
+      },
+    });
+    const w = setup();
+    const r = { left: 100, top: 50, width: 200, height: 100 };
+    setCanvas(w, { getBoundingClientRect: () => r } as unknown as Element);
+    on.pointermove?.({ clientX: 150, clientY: 75 });
+    expect([pointer(w).x, pointer(w).y, aspect(w)]).toEqual([-0.5, 0.5, 2]);
+  });
+
+  it('releases gamepad buttons when the pad is unplugged', () => {
+    const w = setup();
+    const pad = { buttons: [{ pressed: true }], axes: [1, 0] };
+    vi.stubGlobal('navigator', { getGamepads: () => [null, pad] });
+    w.step();
+    expect([isDown(w, 'jump'), axis(w, 'move').x]).toEqual([true, 1]);
+    vi.stubGlobal('navigator', { getGamepads: () => [null, null] });
+    w.step();
+    expect([isDown(w, 'jump'), axis(w, 'move').x]).toEqual([false, 0]);
   });
 });

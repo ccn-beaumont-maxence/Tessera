@@ -104,6 +104,9 @@ describe('color', () => {
     expect(color.hex('#ff0000')).toEqual({ r: 1, g: 0, b: 0, a: 1 });
     expect(color.hex(0x0000ff)).toEqual({ r: 0, g: 0, b: 1, a: 1 });
     expect(() => color.hex('nope')).toThrow('invalid hex color');
+    expect(color.hex('#ff000000')).toEqual({ r: 1, g: 0, b: 0, a: 0 });
+    expect(color.hex('#00ff0080').a).toBeCloseTo(0.502, 3);
+    expect(() => color.hex('#f80')).toThrow('use "#rrggbb" or "#rrggbbaa"');
     expect(color.lerp(color(0, 0, 0, 0), color(1, 1, 1, 1), 0.5)).toEqual(
       color(0.5, 0.5, 0.5, 0.5),
     );

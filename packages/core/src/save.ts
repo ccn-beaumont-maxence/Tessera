@@ -6,7 +6,9 @@ const PREFIX = 'tess:';
 
 function store(): Pick<Storage, 'getItem' | 'setItem'> {
   try {
-    if (typeof localStorage !== 'undefined') return localStorage;
+    // Browsers only: Node 22+ has its own localStorage (a warning without --localstorage-file,
+    // saves that leak across headless runs with it).
+    if ('document' in globalThis) return localStorage;
   } catch {
     // Blocked storage (private mode, sandboxed frame): fall back to memory.
   }

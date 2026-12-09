@@ -56,6 +56,16 @@ export interface EntityDef {
   loc: Loc;
 }
 
+/** An entity as written (prefab merged in), with its children: a placed entity or a prefab. */
+export interface Tree {
+  name: string;
+  /** The prefab it extends ('' when none). */
+  prefab: string;
+  spec: Spec;
+  loc: Loc;
+  children: Tree[];
+}
+
 export interface Parsed {
   path: string;
   dimension: '2d' | '3d';
@@ -68,7 +78,7 @@ export interface Parsed {
   /** Language code -> source text -> translation. */
   strings: Record<string, Record<string, string>>;
   resources: Spec;
-  prefabs: Record<string, { spec: Spec; loc: Loc }>;
+  prefabs: Record<string, Tree>;
   entities: EntityDef[];
   /** Every YAML file this scene depends on (hot reload). */
   files: string[];
@@ -115,12 +125,14 @@ export function join(dir: string, rel: string): string {
 
 /** File names the engine loads as assets (images, models, sounds). */
 export const ASSET = /\.(png|jpe?g|webp|gif|svg|gltf|glb|mp3|ogg|wav|m4a)$/i;
+/** Fields that hold asset paths: `image`, `model`, `sound`, or names ending in Image, Model, Sound. */
+const ASSET_FIELD = /^(image|model|sound)$|(Image|Model|Sound)$/;
 /**
- * A relative path to an asset file, in field `label` (Component.field). URLs (`http:`, `data:`)
- * and root paths (`/hero.png`, served as is) are not; neither is displayed text.
+ * A relative path to an asset file, in an asset field. URLs (`http:`, `data:`) and root paths
+ * (`/hero.png`, served as is) are not.
  */
-const isAsset = (label: string, v: string) =>
-  label !== 'Text.text' && ASSET.test(v) && !/^([a-z]+:|\/)/i.test(v);
+const isAsset = (field: string, v: string) =>
+  ASSET_FIELD.test(field) && ASSET.test(v) && !/^([a-z]+:|\/)/i.test(v);
 
 const AXIS_KEYS = ['left', 'right', 'up', 'down', 'stick'];
 
@@ -232,57 +244,69 @@ export async function parseScene(path: string, io: SceneIO): Promise<Parsed> {
   const prefabData = data.prefabs ?? {};
   if (!isObj(prefabData))
     return loc.at('prefabs').fail('prefabs must map names to a file or components');
+  // Entity grammar, for placed entities and prefabs alike: components, name, prefab, children.
+  const tree = (e: unknown, l: Loc): Tree => {
+    if (!isObj(e))
+      return l.fail('each entity is a map of components (plus optional name, prefab, children)');
+    const { name = '', prefab, children = [], ...rest } = e;
+    if (typeof name !== 'string') return l.at('name').fail('name must be a string');
+    if (!Array.isArray(children)) return l.at('children').fail('children must be a list');
+    let spec = toSpec(rest, l, io);
+    const base = typeof prefab === 'string' ? prefabs[prefab] : undefined;
+    if (prefab !== undefined) {
+      if (!base)
+        return l
+          .at('prefab')
+          .fail(
+            `unknown prefab "${String(prefab)}"${String(prefab) in prefabData ? ' (a prefab can only extend prefabs declared above it)' : suggest(String(prefab), Object.keys(prefabs))}`,
+          );
+      spec = mergeSpec(base.spec, spec);
+    }
+    const own = children.map((c, i) => tree(c, l.at('children', i)));
+    return {
+      name,
+      prefab: base ? String(prefab) : '',
+      spec,
+      loc: l,
+      children: [...(base?.children ?? []), ...own],
+    };
+  };
   for (const [name, v] of Object.entries(prefabData)) {
     if (typeof v === 'string') {
       const file = join(dir, v);
       files.push(file);
       const p = await readYaml(file, io);
-      prefabs[name] = { spec: toSpec(p.data, p.loc, io), loc: p.loc };
-    } else {
-      const l = loc.at('prefabs', name);
-      prefabs[name] = { spec: toSpec(v, l, io), loc: l };
-    }
+      prefabs[name] = tree(p.data, p.loc);
+    } else prefabs[name] = tree(v, loc.at('prefabs', name));
   }
 
   const entityData = data.entities ?? [];
   if (!Array.isArray(entityData)) return loc.at('entities').fail('entities must be a list');
+  const roots = entityData.map((e, i) => tree(e, loc.at('entities', i)));
   const names = new Map<string, number>();
-  const count = (list: unknown[]) => {
-    for (const e of list) {
-      if (!isObj(e)) continue;
-      if (typeof e.name === 'string') names.set(e.name, (names.get(e.name) ?? 0) + 1);
-      if (Array.isArray(e.children)) count(e.children);
+  const count = (list: Tree[]): void => {
+    for (const t of list) {
+      if (t.name) names.set(t.name, (names.get(t.name) ?? 0) + 1);
+      count(t.children);
     }
   };
-  count(entityData);
+  count(roots);
   const entities: EntityDef[] = [];
-  // Pre-order: a parent is always spawned before its children.
-  const walk = (list: unknown[], at: Loc, parent: string | null, prefix: string): void => {
-    for (const [i, e] of list.entries()) {
-      const l: Loc = at.at(i);
-      if (!isObj(e))
-        return l.fail('each entity is a map of components (plus optional name, prefab, children)');
-      const { name = '', prefab, children, ...rest } = e;
-      if (typeof name !== 'string') return l.at('name').fail('name must be a string');
-      let spec = toSpec(rest, l, io);
-      if (prefab !== undefined) {
-        const p = typeof prefab === 'string' ? prefabs[prefab] : undefined;
-        if (!p)
-          return l
-            .at('prefab')
-            .fail(
-              `unknown prefab "${String(prefab)}"${suggest(String(prefab), Object.keys(prefabs))}`,
-            );
-        spec = mergeSpec(p.spec, spec);
-      }
-      const key = name && names.get(name) === 1 ? name : `${prefix}#${i}`;
-      entities.push({ key, parent, name, spec, loc: l });
-      if (children === undefined) continue;
-      if (!Array.isArray(children)) return l.at('children').fail('children must be a list');
-      walk(children, l.at('children'), key, `${key}/`);
+  // Pre-order: a parent is always spawned before its children. Hot reload pairs entities by
+  // key: a unique name, else name or prefab + rank among same-kind siblings, so inserting an
+  // entity of another kind does not shift live state onto the wrong one.
+  const walk = (list: Tree[], parent: string | null, prefix: string): void => {
+    const rank = new Map<string, number>();
+    for (const t of list) {
+      const kind = t.name || t.prefab;
+      const n = rank.get(kind) ?? 0;
+      rank.set(kind, n + 1);
+      const key = t.name && names.get(t.name) === 1 ? t.name : `${prefix}${kind}#${n}`;
+      entities.push({ key, parent, name: t.name, spec: t.spec, loc: t.loc });
+      walk(t.children, key, `${key}/`);
     }
   };
-  walk(entityData, loc.at('entities'), null, '');
+  walk(roots, null, '');
 
   return {
     path,
@@ -314,7 +338,7 @@ export function toSpec(v: unknown, loc: Loc, io: SceneIO): Spec {
     else loc.at(k).fail(`${k} must be a map of fields (use {} for defaults)`);
     const out = spec[k] as Record<string, unknown>;
     for (const [f, val] of Object.entries(out)) {
-      if (typeof val !== 'string' || !isAsset(`${k}.${f}`, val)) continue;
+      if (typeof val !== 'string' || !isAsset(f, val)) continue;
       const path = join(dirOf(loc.file), val);
       if (io.exists?.(path) === false)
         loc

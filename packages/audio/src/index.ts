@@ -3,6 +3,13 @@ import { type Quat, quat, resource, type Vec3, vec3, type World } from '@tessera
 
 const LOG_SIZE = 32;
 
+interface Playing {
+  stop(): void;
+  /** Positional sounds only: where it is (kept while loading) and its panner once started. */
+  at: { x: number; y: number; z: number } | null;
+  panner: PannerNode | null;
+}
+
 const AudioState = resource(
   'Audio',
   () => ({
@@ -11,8 +18,8 @@ const AudioState = resource(
     /** Last sounds requested, newest last (headless assertions). */
     log: [] as { frame: number; url: string; bus: string }[],
     music: null as { url: string; id: number } | null,
-    /** Stop functions of sounds still playing (browser only), by id. */
-    playing: new Map<number, () => void>(),
+    /** Sounds still playing (browser only), by id. */
+    playing: new Map<number, Playing>(),
     nextId: 1,
     /** Camera pose that positional sounds are heard from (see setListener). */
     listener: { position: vec3(), rotation: quat() },
@@ -24,15 +31,22 @@ let ctx: AudioContext | null = null;
 let master: GainNode | null = null;
 const buses = new Map<string, GainNode>();
 
-/** Shared AudioContext, created lazily in browsers; null headless. Resumes on first input. */
+/** Events that count as user activation (a touch pointerdown does not). */
+const UNLOCK = ['pointerup', 'touchend', 'keydown'];
+
+/** Shared AudioContext, created lazily in browsers; null headless. Resumes on user input. */
 function context(): AudioContext | null {
   if (ctx || typeof AudioContext === 'undefined') return ctx;
   const c = new AudioContext();
   ctx = c;
   master = c.createGain();
   master.connect(c.destination);
-  const resume = () => void c.resume();
-  for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, resume, { once: true });
+  // Keep listening until it actually runs: a gesture that does not unlock must not use up the listener.
+  const unlock = () =>
+    void c.resume().then(() => {
+      if (c.state === 'running') for (const ev of UNLOCK) window.removeEventListener(ev, unlock);
+    });
+  for (const ev of UNLOCK) window.addEventListener(ev, unlock);
   return c;
 }
 
@@ -57,7 +71,10 @@ export interface SoundOptions {
   pitch?: number;
   bus?: string;
   loop?: boolean;
-  /** World position for a 3D (panned, distance-attenuated) sound; z is 0 for 2D points. */
+  /**
+   * World position for a panned, distance-attenuated sound. Without z (2D) it is on the plane
+   * and plays at full volume right under the camera.
+   */
   position?: { x: number; y: number; z?: number };
 }
 
@@ -73,11 +90,20 @@ export function playSound(world: World, url: string, options: SoundOptions = {})
   if (!out || !c) return id;
   let src: AudioBufferSourceNode | null = null;
   let stopped = false;
-  s.playing.set(id, () => {
-    stopped = true;
-    src?.stop();
-    s.playing.delete(id);
-  });
+  const at = position ? { x: position.x, y: position.y, z: position.z ?? 0 } : null;
+  // 2D listener sits `Camera2D.height` above the plane: the default refDistance 1 would play
+  // every 2D sound at about 1/height volume.
+  const ref = position && position.z === undefined ? Math.max(1, s.listener.position.z) : 1;
+  const entry: Playing = {
+    stop() {
+      stopped = true;
+      src?.stop();
+      s.playing.delete(id);
+    },
+    at,
+    panner: null,
+  };
+  s.playing.set(id, entry);
   loadSound(url, c).then(
     (buffer) => {
       if (stopped) return;
@@ -88,12 +114,12 @@ export function playSound(world: World, url: string, options: SoundOptions = {})
       src.buffer = buffer;
       src.loop = loop;
       src.playbackRate.value = pitch;
-      if (position) {
+      if (at) {
         const panner = c.createPanner();
         panner.panningModel = 'HRTF';
-        panner.positionX.value = position.x;
-        panner.positionY.value = position.y;
-        panner.positionZ.value = position.z ?? 0;
+        panner.refDistance = ref;
+        entry.panner = panner;
+        place(entry);
         src.connect(panner).connect(gain);
       } else {
         src.connect(gain);
@@ -106,9 +132,30 @@ export function playSound(world: World, url: string, options: SoundOptions = {})
   return id;
 }
 
+function place({ at, panner }: Playing): void {
+  if (!at || !panner) return;
+  panner.positionX.value = at.x;
+  panner.positionY.value = at.y;
+  panner.positionZ.value = at.z;
+}
+
 /** Stops a sound started by playSound (unknown or finished ids are ignored). */
 export function stopSound(world: World, id: number): void {
-  world.resource(AudioState).playing.get(id)?.();
+  world.resource(AudioState).playing.get(id)?.stop();
+}
+
+/** Moves a positional sound (engine loop, ambience); no z keeps it on the 2D plane. Others are ignored. */
+export function setSoundPosition(
+  world: World,
+  id: number,
+  position: { x: number; y: number; z?: number },
+): void {
+  const p = world.resource(AudioState).playing.get(id);
+  if (!p?.at) return;
+  p.at.x = position.x;
+  p.at.y = position.y;
+  p.at.z = position.z ?? 0;
+  place(p);
 }
 
 const FORWARD = vec3(0, 0, -1);

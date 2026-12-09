@@ -102,6 +102,9 @@ importers:
       '@tessera/headless':
         specifier: workspace:*
         version: link:../headless
+      '@tessera/input':
+        specifier: workspace:*
+        version: link:../input
       '@tessera/render':
         specifier: workspace:*
         version: link:../render
@@ -132,6 +135,9 @@ importers:
       '@tessera/physics':
         specifier: workspace:*
         version: link:../physics
+      '@tessera/render':
+        specifier: workspace:*
+        version: link:../render
       '@tessera/scene':
         specifier: workspace:*
         version: link:../scene

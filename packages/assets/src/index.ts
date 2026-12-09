@@ -40,13 +40,6 @@ export const loadTexture = (url: string) =>
 export const loadModel = (url: string) =>
   load(`model:${url}`, () => new GLTFLoader().loadAsync(url));
 
-export const loadText = (url: string) =>
-  load(`text:${url}`, async () => {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.text();
-  });
-
 export const loadSound = (url: string, ctx: BaseAudioContext) =>
   load(`sound:${url}`, async () => {
     const res = await fetch(url);

@@ -14,7 +14,7 @@ async function compare(dir: string, frames: number, script: Script, seed = 1) {
     for (let f = 0; f < frames; f++) {
       script(w, f);
       runFrames(w, 1);
-      if (f % 30 === 29) dumps.push(dump(w));
+      if (f % 30 === 29) dumps.push(dump(w, ''));
     }
     return dumps;
   };

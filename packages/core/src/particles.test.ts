@@ -44,4 +44,21 @@ describe('particles', () => {
     w.step();
     expect(particlesOf(w, e)).toBeUndefined();
   });
+
+  it('derives the particle stream from the world seed', () => {
+    const data = (seed: number) => {
+      const { w, e } = emitter(seed);
+      w.step();
+      w.step();
+      return [...(particlesOf(w, e)?.data ?? [])];
+    };
+    expect(data(1)).toEqual(data(1));
+    expect(data(2)).not.toEqual(data(1));
+  });
+
+  it('leaves the gameplay RNG untouched', () => {
+    const { w } = emitter(7);
+    w.step();
+    expect(w.rng.next()).toBe(new World({ seed: 7 }).rng.next());
+  });
 });

@@ -36,6 +36,9 @@ const pose = (w: World, e: Entity) =>
 const axis = vec3();
 const spin = quat();
 const still = vec3();
+/** Scratch vectors (Rapier copies them). */
+const target = vec3();
+const normal = vec3();
 
 export class Physics3D extends Backend<R.RigidBody, R.Collider> {
   private readonly rw: R.World;
@@ -60,8 +63,9 @@ export class Physics3D extends Backend<R.RigidBody, R.Collider> {
     return this.rw.createRigidBody(desc);
   }
 
-  protected createCollider(_e: Entity, c: ColliderData, body: R.RigidBody): R.Collider {
+  protected createCollider(c: ColliderData, groups: number, body: R.RigidBody): R.Collider {
     const desc = shapeDesc(c.shape, c.size)
+      .setCollisionGroups(groups)
       .setSensor(c.sensor)
       .setFriction(c.friction)
       .setRestitution(c.restitution)
@@ -77,8 +81,10 @@ export class Physics3D extends Backend<R.RigidBody, R.Collider> {
     hw: number,
     hh: number,
     friction: number,
+    groups: number,
   ) {
     const desc = R.ColliderDesc.cuboid(hw, hh, 0.5)
+      .setCollisionGroups(groups)
       .setTranslation(x, y, 0)
       .setFriction(friction)
       .setActiveEvents(R.ActiveEvents.COLLISION_EVENTS);
@@ -97,7 +103,8 @@ export class Physics3D extends Backend<R.RigidBody, R.Collider> {
     return this.rw.createCollider(desc, body);
   }
 
-  protected updateCollider(col: R.Collider, c: ColliderData): void {
+  protected updateCollider(col: R.Collider, c: ColliderData, groups: number): void {
+    col.setCollisionGroups(groups);
     col.setSensor(c.sensor);
     col.setFriction(c.friction);
     col.setRestitution(c.restitution);
@@ -122,11 +129,10 @@ export class Physics3D extends Backend<R.RigidBody, R.Collider> {
       // Move (not teleport) to Transform + velocity * dt: Rapier derives the speed that carries riders.
       const v = rb.velocity;
       const av = rb.angularVelocity;
-      rec.body.setNextKinematicTranslation({
-        x: p.x + v.x * w.dt,
-        y: p.y + v.y * w.dt,
-        z: p.z + v.z * w.dt,
-      });
+      target.x = p.x + v.x * w.dt;
+      target.y = p.y + v.y * w.dt;
+      target.z = p.z + v.z * w.dt;
+      rec.body.setNextKinematicTranslation(target);
       quat.fromAxisAngle(vec3.normalize(av, axis), vec3.len(av) * w.dt, spin);
       rec.body.setNextKinematicRotation(quat.multiply(spin, q, spin));
     } else {
@@ -149,8 +155,14 @@ export class Physics3D extends Backend<R.RigidBody, R.Collider> {
     if (rec.type !== 'kinematic' && (relock || spun)) {
       rec.body.setAngvel(rec.lock ? still : av, true);
     }
-    rec.body.setGravityScale(rb.gravityScale, false);
-    rec.body.setLinearDamping(rb.linearDamping);
+    if (rb.gravityScale !== rec.gs) {
+      rec.gs = rb.gravityScale;
+      rec.body.setGravityScale(rec.gs, true);
+    }
+    if (rb.linearDamping !== rec.ld) {
+      rec.ld = rb.linearDamping;
+      rec.body.setLinearDamping(rec.ld);
+    }
   }
 
   protected simulate(w: World, onEvent: (h1: number, h2: number, started: boolean) => void) {
@@ -187,6 +199,24 @@ export class Physics3D extends Backend<R.RigidBody, R.Collider> {
     return this.rw.getCollider(handle)?.isSensor() ?? false;
   }
 
+  protected contactNormal(h1: number, h2: number, out: Vec3): void {
+    const c1 = this.rw.getCollider(h1);
+    const c2 = this.rw.getCollider(h2);
+    if (!c1 || !c2) return;
+    this.rw.contactPair(c1, c2, (m, flipped) => {
+      if (out.x !== 0 || out.y !== 0 || out.z !== 0 || m.numContacts() === 0) return;
+      const n = m.normal(normal);
+      const s = flipped ? -1 : 1;
+      out.x = n.x * s + 0;
+      out.y = n.y * s + 0;
+      out.z = n.z * s + 0;
+    });
+  }
+
+  protected scaleOf(w: World, e: Entity): Point {
+    return pose(w, e).scale;
+  }
+
   dispose(): void {
     this.queue.free();
     this.rw.free();
@@ -198,12 +228,13 @@ export class Physics3D extends Backend<R.RigidBody, R.Collider> {
     const o = { x: origin.x, y: origin.y, z: origin.z ?? 0 };
     const exclude = opts.exclude === undefined ? undefined : this.recs.get(opts.exclude)?.body;
     const flags = opts.sensors ? undefined : R.QueryFilterFlags.EXCLUDE_SENSORS;
+    const groups = this.queryGroups(opts.mask);
     const hit = this.rw.castRayAndGetNormal(
       new R.Ray(o, d),
       max,
       true,
       flags,
-      undefined,
+      groups,
       undefined,
       exclude,
     );
@@ -217,7 +248,7 @@ export class Physics3D extends Backend<R.RigidBody, R.Collider> {
     };
   }
 
-  overlap(shape: Shape, size: Point, position: Point): Entity[] {
+  overlap(shape: Shape, size: Point, position: Point, mask: string): Entity[] {
     const out: Entity[] = [];
     const pos = { x: position.x, y: position.y, z: position.z ?? 0 };
     this.rw.intersectionsWithShape(
@@ -228,6 +259,8 @@ export class Physics3D extends Backend<R.RigidBody, R.Collider> {
         out.push(this.entityOf(c));
         return true;
       },
+      undefined,
+      this.queryGroups(mask, 'overlap'),
     );
     return out;
   }

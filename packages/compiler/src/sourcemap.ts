@@ -1,4 +1,4 @@
-import type { Pos } from './lexer';
+import type { Pos } from './lexer.ts';
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 

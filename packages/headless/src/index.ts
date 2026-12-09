@@ -52,13 +52,33 @@ export function dumpEntity(world: World, e: Entity): string {
   return parts.join(' ');
 }
 
-/** Whole world: frame number, game resources (`@Score{coins:2}`), then one line per entity. */
-export function dump(world: World): string {
+/** Entities listed per name before the rest are counted on one line. */
+const SHOWN = 10;
+
+/**
+ * Whole world: frame number, game resources (`@Score{coins:2}`), then one line per entity.
+ * Without `filter`, entities past the 10th with one name become a `Name xN more` line;
+ * with it, every entity line containing `filter` is listed (`''` lists all).
+ */
+export function dump(world: World, filter?: string): string {
   const lines = [`frame ${world.frame}`];
   for (const [type, value] of world.resourceList()) {
     if (!type.internal) lines.push(`@${type.name}${formatComponent(type.create(), value)}`);
   }
-  for (const e of world.entities()) lines.push(dumpEntity(world, e));
+  const seen = new Map<string, number>();
+  for (const e of world.entities()) {
+    if (filter === undefined) {
+      const name = world.nameOf(e);
+      const n = (seen.get(name) ?? 0) + 1;
+      seen.set(name, n);
+      if (name && n > SHOWN) continue;
+    }
+    const line = dumpEntity(world, e);
+    if (!filter || line.includes(filter)) lines.push(line);
+  }
+  for (const [name, n] of seen) {
+    if (name && n > SHOWN) lines.push(`${name} x${n - SHOWN} more (filter "${name}" to list)`);
+  }
   return lines.join('\n');
 }
 

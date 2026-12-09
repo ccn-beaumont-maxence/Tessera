@@ -161,6 +161,8 @@ const SPREAD = 1;
 const BUCKET = 2;
 /** Numbers per track segment: x0, z0, x1, z1, half width, depth, time made. */
 export const TRACK_STRIDE = 7;
+/** Segments kept per Terrain; past it the oldest eighth is dropped. */
+const MAX_TRACKS = 16384;
 
 /** Track segments per Terrain (oldest first) and a bucket index of their offsets. */
 interface Tracks {
@@ -173,9 +175,14 @@ const AllTracks = resource('TerrainTracks', () => new Map<Entity, Tracks>(), {
 
 const bucketKey = (bx: number, bz: number) => bx * 92837111 + bz;
 
-/** Track segments on terrain `e` (TRACK_STRIDE numbers each, oldest first), for rendering. */
+const NO_TRACKS: readonly number[] = Object.freeze([]);
+
+/**
+ * Track segments on terrain `e` (TRACK_STRIDE numbers each, oldest first), for rendering. The
+ * array only grows; dropping old segments replaces it, so a new array means redraw everything.
+ */
 export const terrainTracks = (w: World, e: Entity): readonly number[] =>
-  w.resource(AllTracks).get(e)?.segs ?? [];
+  w.resource(AllTracks).get(e)?.segs ?? NO_TRACKS;
 
 /** How much of a track made at `made` is left at `now`: 1 = fresh, 0 = healed. */
 export const trackLife = (t: Pick<TerrainData, 'heal'>, made: number, now: number): number =>
@@ -184,19 +191,26 @@ export const trackLife = (t: Pick<TerrainData, 'heal'>, made: number, now: numbe
 let hitE = -1 as Entity;
 let hitP: Vec3 | null = null;
 let hitT: TerrainData | null = null;
+/** Query of `under`, hoisted with its callback so a lookup allocates nothing. */
+let qx = 0;
+let qz = 0;
+const TERRAINS = [Transform3D, Terrain] as const;
+const probe = (e: Entity, p: { position: Vec3 }, t: TerrainData): void => {
+  if (hitP) return;
+  const lx = qx - p.position.x + t.size.x / 2;
+  const lz = qz - p.position.z + t.size.y / 2;
+  if (lx < 0 || lz < 0 || lx > t.size.x || lz > t.size.y) return;
+  hitE = e;
+  hitP = p.position;
+  hitT = t;
+};
 
 /** The Terrain covering world (x, z) into hitE/hitP/hitT; false if none. */
 function under(w: World, x: number, z: number): boolean {
   hitP = null;
-  w.each([Transform3D, Terrain], (e, p, t) => {
-    if (hitP) return;
-    const lx = x - p.position.x + t.size.x / 2;
-    const lz = z - p.position.z + t.size.y / 2;
-    if (lx < 0 || lz < 0 || lx > t.size.x || lz > t.size.y) return;
-    hitE = e;
-    hitP = p.position;
-    hitT = t;
-  });
+  qx = x;
+  qz = z;
+  w.each(TERRAINS, probe);
   return hitP !== null;
 }
 
@@ -243,12 +257,16 @@ function index(g: Tracks, k: number): void {
   }
 }
 
-/** Drops healed segments once they are many (they are oldest first), re-indexing the rest. */
+/** Drops healed segments once they are many (they are oldest first). */
 function prune(g: Tracks, t: TerrainData, now: number): void {
   let n = 0;
   while (n < g.segs.length && trackLife(t, g.segs[n + 6] as number, now) === 0) n += TRACK_STRIDE;
-  if (n < 256 * TRACK_STRIDE) return;
-  g.segs.splice(0, n);
+  if (n >= 256 * TRACK_STRIDE) drop(g, n);
+}
+
+/** Removes the first `n` numbers (oldest segments) and re-indexes the rest. */
+function drop(g: Tracks, n: number): void {
+  g.segs = g.segs.slice(n);
   g.buckets.clear();
   for (let k = 0; k < g.segs.length; k += TRACK_STRIDE) index(g, k);
 }
@@ -272,6 +290,8 @@ export function terrainTrack(w: World, from: Vec3, to: Vec3, width: number, dept
     all.set(hitE, g);
   }
   if (hitT.heal > 0) prune(g, hitT, w.time);
+  // ponytail: oldest tracks vanish past MAX_TRACKS (bounds memory and revisited buckets).
+  if (g.segs.length >= MAX_TRACKS * TRACK_STRIDE) drop(g, (MAX_TRACKS / 8) * TRACK_STRIDE);
   const k = g.segs.length;
   g.segs.push(from.x, from.z, to.x, to.z, width / 2, depth, w.time);
   index(g, k);
@@ -295,12 +315,12 @@ export function terrainAt(w: World, x: number, z: number, normal?: Vec3): number
     sz = slope.z;
     const g = w.resource(AllTracks).get(hitE);
     const t = hitT;
-    const at = (px: number, pz: number) => trackAt(g, t, w.time, px, pz);
-    const off = at(x, z);
+    const now = w.time;
+    const off = trackAt(g, t, now, x, z);
     y += off;
-    if (normal && g && (off !== 0 || at(x + EPS, z) !== 0)) {
-      sx += (at(x + EPS, z) - at(x - EPS, z)) / (2 * EPS);
-      sz += (at(x, z + EPS) - at(x, z - EPS)) / (2 * EPS);
+    if (normal && g && (off !== 0 || trackAt(g, t, now, x + EPS, z) !== 0)) {
+      sx += (trackAt(g, t, now, x + EPS, z) - trackAt(g, t, now, x - EPS, z)) / (2 * EPS);
+      sz += (trackAt(g, t, now, x, z + EPS) - trackAt(g, t, now, x, z - EPS)) / (2 * EPS);
     }
   }
   if (normal) {

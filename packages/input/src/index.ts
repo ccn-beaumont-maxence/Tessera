@@ -21,11 +21,17 @@ const InputState = resource(
     bindings: {} as Bindings,
     /** Raw buttons currently held (written by DOM listeners or `press`). */
     buttons: new Set<string>(),
+    /** Buttons pressed since the last step: a tap shorter than a step still counts once. */
+    pressed: new Set<string>(),
+    /** A gamepad was connected at the last poll (its buttons are released when it goes). */
+    pad: false,
     sticks: { PadLeft: vec2(), PadRight: vec2() },
     /** Pointer in normalized device coordinates: (-1,-1) bottom-left, (1,1) top-right. */
     pointer: vec2(),
     /** Viewport width / height (pointer NDC to world); 16:9 headless. */
     aspect: 16 / 9,
+    /** Element the pointer and aspect are measured on (see `setCanvas`); null = the window. */
+    view: null as Element | null,
     down: new Set<string>(),
     prev: new Set<string>(),
     axes: new Map<string, Vec2>(),
@@ -100,10 +106,10 @@ function update(world: World): void {
   s.prev = s.down;
   s.down = prev;
   s.down.clear();
-  const any = (list: string[] | undefined) => list?.some((b) => s.buttons.has(b)) ?? false;
-  for (const [name, b] of Object.entries(s.bindings)) {
+  for (const name in s.bindings) {
+    const b = s.bindings[name] as Bindings[string];
     if (Array.isArray(b)) {
-      if (any(b)) s.down.add(name);
+      if (any(s, b)) s.down.add(name);
       continue;
     }
     let a = s.axes.get(name);
@@ -111,13 +117,20 @@ function update(world: World): void {
       a = vec2();
       s.axes.set(name, a);
     }
-    a.x = (any(b.right) ? 1 : 0) - (any(b.left) ? 1 : 0);
-    a.y = (any(b.up) ? 1 : 0) - (any(b.down) ? 1 : 0);
+    a.x = (any(s, b.right) ? 1 : 0) - (any(s, b.left) ? 1 : 0);
+    a.y = (any(s, b.up) ? 1 : 0) - (any(s, b.down) ? 1 : 0);
     if (b.stick && a.x === 0 && a.y === 0) vec2.copy(s.sticks[b.stick], a);
     const len = vec2.len(a);
     if (len > 1) vec2.scale(a, 1 / len, a);
     if (len > 0) s.down.add(name);
   }
+  s.pressed.clear();
+}
+
+function any(s: State, list: string[] | undefined): boolean {
+  if (!list) return false;
+  for (const b of list) if (s.buttons.has(b) || s.pressed.has(b)) return true;
+  return false;
 }
 
 function action(world: World, name: string) {
@@ -154,15 +167,47 @@ export function axis(world: World, name: string): Readonly<Vec2> {
 /** Pointer position in normalized device coordinates. Read-only. */
 export const pointer = (world: World): Readonly<Vec2> => world.resource(InputState).pointer;
 
+/** Moves the pointer to (x, y) in normalized device coordinates (headless tests, tess mcp). */
+export function point(world: World, x: number, y: number): void {
+  const p = world.resource(InputState).pointer;
+  p.x = x;
+  p.y = y;
+}
+
 /** Viewport width / height. */
 export const aspect = (world: World): number => world.resource(InputState).aspect;
+
+/** Measures the pointer and aspect on `canvas` instead of the window (render's `start` calls it). */
+export function setCanvas(world: World, canvas: Element): void {
+  const s = world.resource(InputState);
+  s.view = canvas;
+  measure(s);
+}
+
+const rect = (s: State) =>
+  s.view?.getBoundingClientRect() ?? {
+    left: 0,
+    top: 0,
+    width: window.innerWidth,
+    height: window.innerHeight,
+  };
+
+function measure(s: State): void {
+  const r = rect(s);
+  s.aspect = r.width / Math.max(r.height, 1);
+}
 
 /**
  * Holds a raw button, the first button bound to an action, or one direction of an axis action
  * (`move.left`) (headless tests, replays).
  */
 export function press(world: World, buttonOrAction: string): void {
-  world.resource(InputState).buttons.add(firstButton(world, buttonOrAction));
+  down(world.resource(InputState), firstButton(world, buttonOrAction));
+}
+
+function down(s: State, button: string): void {
+  s.buttons.add(button);
+  s.pressed.add(button);
 }
 
 export function release(world: World, buttonOrAction: string): void {
@@ -201,23 +246,35 @@ type State = ReturnType<typeof InputState.create>;
 
 function pollGamepad(s: State): void {
   const pads = typeof navigator !== 'undefined' ? navigator.getGamepads?.() : undefined;
-  const pad = pads?.find((p) => p);
-  if (!pad) return;
-  pad.buttons.forEach((b, i) => {
+  let pad: Gamepad | null = null;
+  if (pads) for (const p of pads) if (p && !pad) pad = p;
+  if (!pad) {
+    // Unplugged: release its buttons once (headless `press(w, 'PadA')` must survive).
+    if (s.pad) {
+      for (const name of PAD_BUTTONS) s.buttons.delete(name);
+      vec2.copy(ZERO, s.sticks.PadLeft);
+      vec2.copy(ZERO, s.sticks.PadRight);
+    }
+    s.pad = false;
+    return;
+  }
+  s.pad = true;
+  for (let i = 0; i < pad.buttons.length; i++) {
     const name = PAD_BUTTONS[i];
-    if (!name) return;
-    if (b.pressed) s.buttons.add(name);
+    if (!name) continue;
+    if (pad.buttons[i]?.pressed) s.buttons.add(name);
     else s.buttons.delete(name);
-  });
-  const stick = (out: Vec2, ix: number) => {
-    const x = pad.axes[ix] ?? 0;
-    const y = -(pad.axes[ix + 1] ?? 0);
-    const dead = Math.hypot(x, y) < DEADZONE;
-    out.x = dead ? 0 : x;
-    out.y = dead ? 0 : y;
-  };
-  stick(s.sticks.PadLeft, 0);
-  stick(s.sticks.PadRight, 2);
+  }
+  stick(pad, s.sticks.PadLeft, 0);
+  stick(pad, s.sticks.PadRight, 2);
+}
+
+function stick(pad: Gamepad, out: Vec2, ix: number): void {
+  const x = pad.axes[ix] ?? 0;
+  const y = -(pad.axes[ix + 1] ?? 0);
+  const dead = Math.hypot(x, y) < DEADZONE;
+  out.x = dead ? 0 : x;
+  out.y = dead ? 0 : y;
 }
 
 function attach(world: World): void {
@@ -233,20 +290,29 @@ function attach(world: World): void {
   };
   window.addEventListener('keydown', (e) => {
     if (bound().has(e.code)) e.preventDefault();
-    s.buttons.add(e.code);
+    down(s, e.code);
   });
   window.addEventListener('keyup', (e) => s.buttons.delete(e.code));
-  window.addEventListener('pointerdown', (e) => s.buttons.add(MOUSE[e.button] ?? 'MouseLeft'));
-  window.addEventListener('pointerup', (e) => s.buttons.delete(MOUSE[e.button] ?? 'MouseLeft'));
-  window.addEventListener('pointermove', (e) => {
-    s.pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
-    s.pointer.y = 1 - (e.clientY / window.innerHeight) * 2;
-  });
-  const resize = () => {
-    s.aspect = window.innerWidth / Math.max(window.innerHeight, 1);
+  // A touch tap fires no pointermove first: every pointer event records the position.
+  const move = (e: PointerEvent) => {
+    const r = rect(s);
+    s.pointer.x = ((e.clientX - r.left) / Math.max(r.width, 1)) * 2 - 1;
+    s.pointer.y = 1 - ((e.clientY - r.top) / Math.max(r.height, 1)) * 2;
   };
-  resize();
-  window.addEventListener('resize', resize);
+  const up = (e: PointerEvent) => {
+    move(e);
+    s.buttons.delete(MOUSE[e.button] ?? 'MouseLeft');
+  };
+  window.addEventListener('pointerdown', (e) => {
+    move(e);
+    down(s, MOUSE[e.button] ?? 'MouseLeft');
+  });
+  window.addEventListener('pointerup', up);
+  // The browser took the gesture over (scroll, system UI): the touch is over.
+  window.addEventListener('pointercancel', up);
+  window.addEventListener('pointermove', move);
+  measure(s);
+  window.addEventListener('resize', () => measure(s));
   window.addEventListener('contextmenu', (e) => e.preventDefault());
   window.addEventListener('blur', () => s.buttons.clear());
 }

@@ -87,6 +87,8 @@ export async function main(argv: string[]): Promise<number> {
       trials: { type: 'string', default: '3' },
       tasks: { type: 'string' },
       oracle: { type: 'boolean', default: false },
+      // Directory for RESULTS.md (CI writes outside the repo).
+      out: { type: 'string', default: BENCH },
     },
   });
   const trials = Number(values.trials);
@@ -165,11 +167,12 @@ export async function main(argv: string[]): Promise<number> {
   }
   rmSync(tmp, { recursive: true, force: true });
 
+  const results = join(values.out, 'RESULTS.md');
   writeFileSync(
-    join(BENCH, 'RESULTS.md'),
+    results,
     report({ model, effort, trials, oracle: values.oracle, sizes, contextTokens, attempts }),
   );
-  console.log(`wrote ${join(BENCH, 'RESULTS.md')}`);
+  console.log(`wrote ${results}`);
   return attempts.every((a) => a.pass) || !values.oracle ? 0 : 1;
 }
 

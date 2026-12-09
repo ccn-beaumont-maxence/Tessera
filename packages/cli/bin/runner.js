@@ -3,7 +3,7 @@
 import { fileURLToPath } from 'node:url';
 import { createServer, createServerModuleRunner, runnerImport } from 'vite';
 
-const pluginPath = fileURLToPath(new URL('../../compiler/src/vite.ts', import.meta.url));
+const pluginPath = fileURLToPath(new URL('../src/vite.ts', import.meta.url));
 
 /** Imports `entry` (absolute path) and calls `fn(module, importer)`; returns its result. */
 export async function runTs(entry, fn) {
@@ -15,7 +15,7 @@ export async function runTs(entry, fn) {
     configFile: false,
     logLevel: 'error',
     appType: 'custom',
-    plugins: [plugin.tess()],
+    plugins: plugin.plugins(),
     server: { middlewareMode: true, hmr: false, ws: false },
   });
   const runner = createServerModuleRunner(server.environments.ssr, { hmr: false });

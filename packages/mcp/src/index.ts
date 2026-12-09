@@ -5,9 +5,10 @@ import { launch, pageUrl, serve } from '@tessera/cli';
 import { z } from 'zod';
 
 const INSTRUCTIONS = `Inspect and drive a running Tessera game. Call \`open\` first unless a game was given at startup.
+The game opens paused at frame 0, so \`step N\` matches \`tess run --frames N\`; \`run\` resumes it.
 Start with \`state\` (one line per entity: #id Name Component{non-default fields}; @Resource lines).
 \`inspect\` shows every field of one entity. \`step\` pauses and advances N fixed frames (60/s).
-\`set\` edits a component or resource field. \`input\` holds or releases an action or key.
+\`set\` edits a component or resource field. \`input\` holds or releases an action or key, or moves the pointer.
 \`logs\` returns console output and runtime errors (the game pauses itself on an error).
 \`screenshot\` shows the current frame. \`reload\` restarts the game.`;
 
@@ -23,21 +24,18 @@ const target = (w, a) => {
     const r = w.resourceList().find(([t]) => t.name === a.resource && !t.internal);
     return r ? r[1] : fail('no resource "' + a.resource + '" (have: ' + w.resourceList().filter(([t]) => !t.internal).map(([t]) => t.name).join(', ') + ')');
   }
+  if (a.entity === undefined || !a.component) fail('set needs entity and component (e.g. Transform2D), or resource');
   if (!w.alive(a.entity)) fail('entity #' + a.entity + ' does not exist');
   const c = w.components(a.entity).find(([t]) => t.name === a.component);
   return c ? c[1] : fail('#' + a.entity + ' has no ' + a.component + ' (has: ' + w.components(a.entity).map(([t]) => t.name).join(', ') + ')');
 };
-const state = (filter) => {
-  const lines = h.dump(world()).split('\\n');
-  const ents = lines.filter((l) => l.startsWith('#') && (!filter || l.includes(filter)));
-  return ['paused: ' + run().paused, ...lines.filter((l) => !l.startsWith('#')), ...ents].join('\\n');
-};
+const state = (filter) => 'paused: ' + run().paused + '\\n' + h.dump(world(), filter);
 window.__mcp = {
   state: (a) => state(a.filter),
   inspect: (a) => {
     const w = world();
     if (!w.alive(a.entity)) fail('entity #' + a.entity + ' does not exist');
-    return JSON.stringify({ id: a.entity, name: w.nameOf(a.entity), components: Object.fromEntries(w.components(a.entity).map(([t, v]) => [t.name, v])) });
+    return [('#' + a.entity + ' ' + w.nameOf(a.entity)).trim(), ...w.components(a.entity).map(([t, v]) => t.name + h.formatValue(v))].join('\\n');
   },
   set: (a) => {
     const w = world();
@@ -53,7 +51,13 @@ window.__mcp = {
   },
   step: (a) => { run().paused = true; run().step(a.frames); return state(a.filter); },
   run: (a) => { run().paused = a.paused; return 'paused: ' + a.paused; },
-  input: (a) => { run()[a.down ? 'press' : 'release'](a.name); return (a.down ? 'holding ' : 'released ') + a.name; },
+  input: (a) => {
+    if (a.at) run().point(a.at[0], a.at[1]);
+    if (a.name === 'pointer') return a.at ? 'pointer at (' + a.at + ')' : fail('pointer needs at: [x, y], -1..1 from the bottom-left of the screen');
+    if (a.down === undefined) fail('input needs down: true (hold) or false (release)');
+    run()[a.down ? 'press' : 'release'](a.name);
+    return (a.down ? 'holding ' : 'released ') + a.name;
+  },
 };
 window.__mcpReady = true;
 `;
@@ -79,14 +83,20 @@ export async function createTessServer(
   const ops = PAGE_OPS(require.resolve('@tessera/headless'));
   let logs: string[] = [];
   page.on('console', (m) => {
-    if (m.type() !== 'debug' && !m.text().startsWith('[vite]'))
+    // Chromium GL driver chatter ("GPU stall due to ReadPixels") is not the game's output.
+    if (
+      m.type() !== 'debug' &&
+      !m.text().startsWith('[vite]') &&
+      !m.text().includes('GL Driver Message')
+    )
       logs.push(`${m.type()}: ${m.text()}`);
   });
   page.on('pageerror', (e) => logs.push(`error: ${e.message}`));
 
   const open = async () => {
     if (!path) throw new Error('no game open: call `open` with a scene .yaml or a main .ts path');
-    await page.goto(pageUrl(vite, path, `&seed=${options.seed ?? 1}`));
+    // Paused at frame 0: `step N` reproduces `tess run --frames N`.
+    await page.goto(pageUrl(vite, path, `&frames=0&seed=${options.seed ?? 1}`));
     const status = await page
       .waitForFunction(() => (globalThis as { __tess?: string }).__tess, null, { timeout: 60_000 })
       .then((h) => h.jsonValue());
@@ -98,13 +108,18 @@ export async function createTessServer(
 
   const op = async (name: string, args: Record<string, unknown>) => {
     if (!path) throw new Error('no game open: call `open` with a scene .yaml or a main .ts path');
-    return page.evaluate(
-      ([n, a]) => {
-        const g = globalThis as unknown as { __mcp: Record<string, (a: unknown) => string> };
-        return (g.__mcp[n as string] as (a: unknown) => string)(a);
-      },
-      [name, args] as const,
-    );
+    return page
+      .evaluate(
+        ([n, a]) => {
+          const g = globalThis as unknown as { __mcp: Record<string, (a: unknown) => string> };
+          return (g.__mcp[n as string] as (a: unknown) => string)(a);
+        },
+        [name, args] as const,
+      )
+      .catch((e: Error) => {
+        // Keep the game's one-line message, drop Playwright's prefix and stack.
+        throw new Error(e.message.split('\n')[0]?.replace(/^page\.evaluate: (Error: )?/, ''));
+      });
   };
   const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 
@@ -139,7 +154,10 @@ export async function createTessServer(
   );
   server.registerTool(
     'inspect',
-    { description: 'Every component and field of one entity, as JSON.', inputSchema: { entity } },
+    {
+      description: 'Every field of one entity: a `#id Name` line, then one line per component.',
+      inputSchema: { entity },
+    },
     async (a) => text(await op('inspect', a)),
   );
   server.registerTool(
@@ -174,8 +192,15 @@ export async function createTessServer(
     'input',
     {
       description:
-        'Hold (down=true) or release an input action (jump), one direction of an axis action (move.left) or a key code (ArrowLeft).',
-      inputSchema: { name: z.string(), down: z.boolean() },
+        'Hold (down=true) or release an input action (jump), one direction of an axis action (move.left) or a key code (ArrowLeft, MouseLeft). `at` moves the pointer first; name `pointer` only moves it.',
+      inputSchema: {
+        name: z.string(),
+        down: z.boolean().optional(),
+        at: z
+          .tuple([z.number(), z.number()])
+          .optional()
+          .describe('pointer [x, y] on screen, -1..1, (-1,-1) bottom-left'),
+      },
     },
     async (a) => text(await op('input', a)),
   );

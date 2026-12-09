@@ -1,4 +1,5 @@
 import { color, quat, vec3 } from './math';
+import { Rng } from './rng';
 import { Transform2D, Transform3D, worldTransform2D, worldTransform3D } from './transform';
 import { component, type Entity, mut, resource, type System, type World } from './world';
 
@@ -6,7 +7,8 @@ import { component, type Entity, mut, resource, type System, type World } from '
  * Emits `rate` particles per second plus `burst` at once (reset to 0 after emitting), from
  * the entity's position, along its up axis (+Y) within a `spread` cone (radians, 2π = all
  * directions). Particles live `lifetime` s, fall with `gravity` m/s², fade from `color`/`size`
- * to `endColor`/`endSize`. At most `max` alive; they vanish with the emitter.
+ * to `endColor`/`endSize` (alpha included). At most `max` alive; they vanish with the emitter.
+ * Higher `layer` draws on top (2D, like Sprite.layer). Their randomness never touches `world.rng`.
  */
 export const Particles = component('Particles', () => ({
   rate: 10,
@@ -20,6 +22,7 @@ export const Particles = component('Particles', () => ({
   size: 0.2,
   endSize: 0,
   max: 100,
+  layer: 0,
 }));
 
 /** Floats per particle: x y z vx vy vz age. */
@@ -32,13 +35,17 @@ export interface ParticlePool {
   carry: number;
 }
 
-const Pools = resource('ParticlePools', () => new Map<Entity, ParticlePool>(), {
-  internal: true,
-});
+const Pools = resource(
+  'ParticlePools',
+  // Own stream (seeded from world.seed on first use): cosmetic emitter tweaks must not shift
+  // gameplay rolls on world.rng.
+  () => ({ pools: new Map<Entity, ParticlePool>(), rng: null as Rng | null }),
+  { internal: true },
+);
 
 /** Live particles of an emitter (for rendering), or undefined. */
 export const particlesOf = (w: World, e: Entity): Readonly<ParticlePool> | undefined =>
-  w.resource(Pools).get(e);
+  w.resource(Pools).pools.get(e);
 
 const p2 = Transform2D.create();
 const p3 = Transform3D.create();
@@ -51,7 +58,10 @@ export const ParticleSystem: System = {
   reads: [Transform2D, Transform3D],
   writes: [Particles],
   run(w) {
-    const pools = w.resource(Pools);
+    const state = w.resource(Pools);
+    const { pools } = state;
+    state.rng ??= new Rng(w.seed ^ 0x9e3779b9);
+    const rng = state.rng;
     for (const e of pools.keys()) if (!w.has(e, Particles)) pools.delete(e);
     w.each([mut(Particles)], (e, p) => {
       let pool = pools.get(e);
@@ -84,8 +94,8 @@ export const ParticleSystem: System = {
       const rot = is3d ? p3.rotation : UP;
       for (; n > 0 && pool.count < p.max; n--) {
         // Direction in a cone around +Y: polar angle up to spread/2, then the emitter's rotation.
-        const theta = (w.rng.next() - 0.5) * Math.min(p.spread, Math.PI * 2);
-        const phi = is3d ? w.rng.next() * Math.PI * 2 : 0;
+        const theta = (rng.next() - 0.5) * Math.min(p.spread, Math.PI * 2);
+        const phi = is3d ? rng.next() * Math.PI * 2 : 0;
         dir.x = Math.sin(theta) * Math.cos(phi);
         dir.y = Math.cos(theta);
         dir.z = Math.sin(theta) * Math.sin(phi);
@@ -97,7 +107,7 @@ export const ParticleSystem: System = {
           dir.x = c * x - s * dir.y;
           dir.y = s * x + c * dir.y;
         }
-        const speed = p.speed * (0.5 + 0.5 * w.rng.next());
+        const speed = p.speed * (0.5 + 0.5 * rng.next());
         const o = pool.count * PARTICLE_STRIDE;
         d[o] = at.x;
         d[o + 1] = at.y;

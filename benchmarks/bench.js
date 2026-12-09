@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// `pnpm bench [--model M] [--effort E] [--trials N] [--tasks a,b] [--oracle]`
+// `pnpm bench [--model M] [--effort E] [--trials N] [--tasks a,b] [--oracle] [--out dir]`
 import { fileURLToPath } from 'node:url';
 import { runTs } from '@tessera/cli/runner';
 

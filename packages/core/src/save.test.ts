@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { load, save } from './save';
 
 describe('save/load', () => {
@@ -11,5 +11,17 @@ describe('save/load', () => {
     expect(load('name', '')).toBe('ada');
     expect(load('done', false)).toBe(true);
     expect(load('name', 7)).toBe(7);
+  });
+
+  it('keeps headless saves in memory even where Node has a localStorage', () => {
+    const setItem = vi.fn();
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem });
+    try {
+      save('headless', 1);
+      expect(setItem).not.toHaveBeenCalled();
+      expect(load('headless', 0)).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -47,6 +47,7 @@ import {
   type SceneIO,
   type Spec,
   suggest,
+  type Tree,
   toSpec,
 } from './parse';
 
@@ -150,7 +151,7 @@ const ENUMS: Record<string, string[]> = {
 
 /**
  * Converts a YAML value onto a default: [x, y(, z)] for vectors, [rx, ry, rz] Euler radians
- * or [x, y, z, w] for quaternions, '#rrggbb' or [r, g, b(, a)] for colors (asset paths are
+ * or [x, y, z, w] for quaternions, '#rrggbb(aa)' or [r, g, b(, a)] for colors (asset paths are
  * already URLs: see toSpec).
  */
 function convert(def: unknown, val: unknown, loc: Loc, label: string): unknown {
@@ -172,14 +173,30 @@ function convert(def: unknown, val: unknown, loc: Loc, label: string): unknown {
   if (typeof def !== 'object' || def === null) return val;
   const o = def as Record<string, unknown>;
   const keys = Object.keys(o);
+  // An empty-object default is an open record of number lists (SpriteAnimation.clips: { idle: [0, 1] }),
+  // copied so spawned entities do not share the scene's lists.
+  if (keys.length === 0) {
+    if (typeof val !== 'object' || Array.isArray(val)) return expect('{ name: [numbers], ... }');
+    const out: Record<string, number[]> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (!Array.isArray(v) || !v.every((n) => typeof n === 'number'))
+        loc.at(k).fail(`${label}.${k} expects a list of numbers, got ${JSON.stringify(v)}`);
+      out[k] = [...(v as number[])];
+    }
+    return out;
+  }
   const sig = keys.join('');
   // Objects ({r, g, b, a} from code like Tess `spawn`) take the field-by-field path below.
   if (sig === 'rgba' && (typeof val !== 'object' || Array.isArray(val))) {
-    if (typeof val === 'string') return color.hex(val, o as never);
+    if (typeof val === 'string') {
+      if (!/^#?([0-9a-f]{6}|[0-9a-f]{8})$/i.test(val))
+        return expect('"#rrggbb", "#rrggbbaa" or [r, g, b, a]');
+      return color.hex(val, o as never);
+    }
     if (Array.isArray(val) && val.length >= 3 && val.every((n) => typeof n === 'number')) {
       return Object.assign(o, { r: val[0], g: val[1], b: val[2], a: val[3] ?? 1 });
     }
-    return expect('"#rrggbb" or [r, g, b, a]');
+    return expect('"#rrggbb", "#rrggbbaa" or [r, g, b, a]');
   }
   if (Array.isArray(val)) {
     if (!val.every((n) => typeof n === 'number')) return expect('numbers');
@@ -200,8 +217,10 @@ function convert(def: unknown, val: unknown, loc: Loc, label: string): unknown {
   if (typeof val !== 'object') return expect(`{ ${keys.join(', ')} }`);
   for (const [k, v] of Object.entries(val)) {
     if (!(k in o))
-      loc.fail(`unknown field "${k}" in ${label}${suggest(k, keys)} (fields: ${keys.join(', ')})`);
-    o[k] = convert(o[k], v, loc, `${label}.${k}`);
+      loc
+        .at(k)
+        .fail(`unknown field "${k}" in ${label}${suggest(k, keys)} (fields: ${keys.join(', ')})`);
+    o[k] = convert(o[k], v, loc.at(k), `${label}.${k}`);
   }
   return o;
 }
@@ -225,9 +244,12 @@ function addSpec(world: World, e: Entity, spec: Spec, r: Registry, loc: Loc): vo
   }
 }
 
+/** A prefab and its children, depth first. */
+const nodes = (t: Tree): Tree[] => [t, ...t.children.flatMap(nodes)];
+
 const usesAny = (p: Parsed, names: string[]) =>
-  [...p.entities.map((e) => e.spec), ...Object.values(p.prefabs).map((x) => x.spec)].some((s) =>
-    names.some((n) => n in s),
+  [...p.entities, ...Object.values(p.prefabs).flatMap(nodes)].some((s) =>
+    names.some((n) => n in s.spec),
   );
 
 /** Loads scripts and physics, and checks names, so that instantiate() cannot need I/O. */
@@ -253,7 +275,8 @@ function check(parsed: Parsed, r: Registry): void {
         .fail(`unknown resource "${name}"${suggest(name, Object.keys(r.resources))}`);
   }
   const wrong = parsed.dimension === '2d' ? 'Camera3D' : 'Camera2D';
-  for (const { spec, loc } of [...parsed.entities, ...Object.values(parsed.prefabs)]) {
+  const prefabNodes = Object.values(parsed.prefabs).flatMap(nodes);
+  for (const { spec, loc } of [...parsed.entities, ...prefabNodes]) {
     if (wrong in spec)
       loc
         .at(wrong)
@@ -261,23 +284,27 @@ function check(parsed: Parsed, r: Registry): void {
           `${wrong} does nothing in a dimension: ${parsed.dimension} scene (use Camera${parsed.dimension.toUpperCase()})`,
         );
   }
-  for (const def of parsed.entities) {
-    for (const name of Object.keys(def.spec)) componentType(r, name, def.loc.at(name));
-    const body = ['RigidBody', 'Collider'].find((n) => n in def.spec);
-    if (def.parent !== null && body)
-      def.loc
+  const noBody = ({ spec, loc }: { spec: Spec; loc: Loc }) => {
+    const body = ['RigidBody', 'Collider'].find((n) => n in spec);
+    if (body)
+      loc
         .at(body)
         .fail(
           `${body} on a child entity: physics bodies must be root entities (move it out of children:, or put it on the parent)`,
         );
+  };
+  for (const def of parsed.entities) {
+    for (const name of Object.keys(def.spec)) componentType(r, name, def.loc.at(name));
+    if (def.parent !== null) noBody(def);
   }
   // Prefabs are often spawned only from code: check their fields now, not on the first spawn.
-  for (const p of Object.values(parsed.prefabs)) {
+  for (const p of prefabNodes) {
     for (const [name, fields] of Object.entries(p.spec)) {
       const l = p.loc.at(name);
       convert(componentType(r, name, l).create(), fields, l, name);
     }
   }
+  for (const p of Object.values(parsed.prefabs)) p.children.flatMap(nodes).forEach(noBody);
 }
 
 const usesPhysics = (p: Parsed) =>
@@ -516,8 +543,8 @@ export function reload(world: World, next: Parsed): boolean {
       for (const k of new Set([...Object.keys(old), ...Object.keys(fields)])) {
         if (same(old[k], fields[k])) continue;
         if (!(k in defaults))
-          l.fail(`unknown field "${k}" in ${name}${suggest(k, Object.keys(defaults))}`);
-        live[k] = convert(defaults[k], fields[k], l, `${name}.${k}`);
+          l.at(k).fail(`unknown field "${k}" in ${name}${suggest(k, Object.keys(defaults))}`);
+        live[k] = convert(defaults[k], fields[k], l.at(k), `${name}.${k}`);
       }
     }
     for (const name of Object.keys(cur.spec)) {
@@ -553,7 +580,17 @@ export function spawnPrefab(world: World, name: string, overrides: Spec = {}): E
   for (const [k, v] of Object.entries(p.spec)) spec[k] = { ...v, ...over[k] };
   for (const [k, v] of Object.entries(over)) spec[k] ??= v;
   addSpec(world, e, spec, r, p.loc);
+  spawnChildren(world, e, p, r);
   return e;
+}
+
+function spawnChildren(world: World, parent: Entity, t: Tree, r: Registry): void {
+  for (const c of t.children) {
+    const e = world.spawn(c.name);
+    addSpec(world, e, c.spec, r, c.loc);
+    world.add(e, Parent, { entity: parent });
+    spawnChildren(world, e, c, r);
+  }
 }
 
 /** A Game whose world is built from a YAML scene file. */
